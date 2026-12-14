@@ -20,6 +20,8 @@ export const ZH_PALETTE: Record<string, string> = {
   "Uptime": "运行时间",
   "Network": "网络",
   "System load": "系统负载",
+  "Top CPU": "CPU 排行",
+  "Top processes using CPU": "占用 CPU 最多的进程",
   "Now playing": "正在播放",
   "Remaining quota": "剩余配额",
   "AI sessions": "AI 会话",
@@ -62,6 +64,7 @@ export const ZH_PALETTE: Record<string, string> = {
   // Search tags (the English tag string is also searched)
   "clock time": "clock 时间 时钟",
   "cpu processor": "cpu 处理器",
+  "cpu processes top usage": "cpu 进程 占用 排行",
   "ram memory": "ram 内存",
   "now playing music": "now playing 音乐 播放",
   "quota usage limit ai": "quota 配额 用量 上限 ai",

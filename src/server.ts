@@ -7,6 +7,7 @@ const COMPRESSIBLE = /^(text\/|application\/(javascript|json|manifest\+json)|ima
 const gzCache = new Map<string, Uint8Array>();
 import { defaultAddress, isLocal, lanIp, localHostName, localResolves, ownNetworks, phoneAddresses, tailnetName } from "./net";
 import { Pairing, cookieToken, expiryFrom, tokenCookie, withDevicesLock } from "./pairing";
+import { ManageAuth, clearManageCookie, manageCookie, manageCookieToken } from "./manage-auth";
 import { SOUND_MAX, SOUND_TYPES, SoundLibrary, SoundPlayer, bareId, SOUND_ID_HEX, type SpawnFn } from "./sounds";
 import type { HassLike } from "./automation-types";
 import { HassClient } from "./hass/client";
@@ -24,7 +25,7 @@ import { RuleEngine } from "./rules";
 import { WeatherService } from "./weather";
 import { NotificationStore, PushStore, WebhookKey, parsePushBody, webhookExamples, type NotifyLevel } from "./webhooks";
 import { abortableSleep, runMacro, type MacroCtx } from "./macro";
-import { hostAllowed, localRequestError, originAllowed, phoneNames } from "./guard";
+import { extraAllowedHosts, hostAllowed, localRequestError, originAllowed, phoneNames, proxyHostAllowed } from "./guard";
 import { LayoutHistory } from "./layout-history";
 import { Icons, IMG_ID_RE, BUNDLE_ID_RE, UPLOAD_MAX } from "./icons";
 import { QuotaHistory } from "./ai/history";
@@ -84,7 +85,7 @@ import type { SourceDeps } from "./plugins/sources";
 import { forbiddenPage, pickLanguage, wantsPage } from "./forbidden-page";
 import { layoutFrames, unusualClose } from "./ws-frames";
 import { DropLog, buildReport, windowsVersion } from "./report";
-import { VisitorLog } from "./visitors";
+import { VisitorLog, plainIp } from "./visitors";
 import { homedir, hostname as osHostname, release as osRelease, userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -140,6 +141,8 @@ export interface StartOptions {
   weatherMs?: number;
   /** Rules time/idle tick, default 30 s. */
   rulesTickMs?: number;
+  /** Front-app poll interval when a front-app rule is active and a phone is connected (default 1500 ms). */
+  frontAppPollMs?: number;
   /** Soundboard library (tests: temp home and fake afinfo). */
   sounds?: SoundLibrary;
   /** How sound player processes are started (tests: a fake; never plays audio). */
@@ -192,6 +195,11 @@ export interface StartOptions {
   pluginDeps?: Partial<SourceDeps>;
   /** Code plugins (tests: fake spawn, temp log/data folders, short timers). */
   pluginHostDeps?: Partial<HostsDeps>;
+  /** Remote manage unlock/session store (tests: a temp file or injected instance). */
+  manageAuth?: ManageAuth;
+  manageSessionsFile?: string;
+  /** Extra allowed hostnames for reverse proxies / custom domains (defaults to NOOKDECK_HOSTS). */
+  extraHosts?: string[];
 }
 
 interface WsData {
@@ -283,7 +291,7 @@ export async function startServer(opts: StartOptions = {}) {
   let layoutAssets: Record<string, any> = await icons.layoutAssets(layout).catch(() => ({}));
   /** The layout and its icons as WebSocket messages (big icon maps go in parts first: see ws-frames.ts). */
   const sendLayout = (ws: ServerWebSocket<WsData>) => { try { for (const f of layoutFrames(layout, layoutAssets)) ws.send(f); } catch {} };
-  const broadcastLayout = () => { const frames = layoutFrames(layout, layoutAssets); for (const ws of sockets) { try { for (const f of frames) ws.send(f); } catch {} } syncOnAirNeed(); };
+  const broadcastLayout = () => { const frames = layoutFrames(layout, layoutAssets); for (const ws of sockets) { try { for (const f of frames) ws.send(f); } catch {} } syncOnAirNeed(); syncFrontAppNeed(); };
   let catalogGz: Uint8Array | undefined;
   const sounds = opts.sounds ?? new SoundLibrary();
   const player = new SoundPlayer({ spawn: opts.soundSpawn, which: opts.soundWhich, onChange: (ids) => broadcast({ type: "sounds-playing", ids }) });
@@ -295,6 +303,8 @@ export async function startServer(opts: StartOptions = {}) {
   const visitors = new VisitorLog();
   const startedAt = Date.now();
   const pairing = new Pairing(opts.onPinChange, opts.pin);
+  const manageAuth = opts.manageAuth ?? new ManageAuth({ file: opts.manageSessionsFile });
+  await manageAuth.load();
 
   const send = (ws: ServerWebSocket<WsData>, msg: unknown) => {
     try { ws.send(JSON.stringify(msg)); } catch {}
@@ -461,6 +471,27 @@ export async function startServer(opts: StartOptions = {}) {
   });
   const rulesTimer = setInterval(() => rules.tick(), opts.rulesTickMs ?? 30_000);
   (rulesTimer as any).unref?.();
+  let frontAppTimer: ReturnType<typeof setInterval> | undefined;
+  let frontAppBusy = false;
+  const pollFrontApp = async () => {
+    if (stopped || frontAppBusy) return;
+    frontAppBusy = true;
+    try {
+      const f = await av.frontApp(false).catch(() => null);
+      if (!stopped) rules.setFrontApp(f ? { id: f.id, ...(f.title ? { title: f.title } : {}) } : null);
+    } finally { frontAppBusy = false; }
+  };
+  function syncFrontAppNeed(): void {
+    const need = sockets.size > 0 && (layout.rules ?? []).some((r) => r.enabled && r.when.kind === "front-app");
+    if (need && !frontAppTimer) {
+      void pollFrontApp();
+      frontAppTimer = setInterval(pollFrontApp, opts.frontAppPollMs ?? 1500);
+      (frontAppTimer as any).unref?.();
+    } else if (!need && frontAppTimer) {
+      clearInterval(frontAppTimer);
+      frontAppTimer = undefined;
+    }
+  }
   const unsubHass = hass.onState?.((id, st) => rules.setHass(id, st?.state));
 
   const weather = new WeatherService({ fetch: opts.weatherFetch, hass: () => hass });
@@ -712,9 +743,27 @@ export async function startServer(opts: StartOptions = {}) {
     }, what === "media" ? 250 : 0);
   }
 
-  // Localhost-only routes: peer must be this machine AND the request must come from our own pages (Host, Origin,
-  // JSON content type, X-Nookdeck header), so a web page open in a browser here cannot drive the API.
-  const guardLocal = (server: Server<WsData>, req: Request, kind: { upload?: boolean; hook?: boolean } = {}): Response | null => {
+  // Localhost-only (or remote-unlocked manage session) routes: peer must be this machine OR carry a valid nd_manage cookie,
+  // AND the request must pass Host, Origin, JSON content type, and X-Nookdeck checks so another site cannot drive the API.
+  const allowedRemoteNames = async (hostHeader: string | null, port: number): Promise<{ names: string[]; proxyHost?: boolean } | null> => {
+    const host = await (opts.hostName ?? localHostName)().catch(() => "");
+    const ips = opts.interfaces ? Object.values(opts.interfaces()).flatMap((l) => (l ?? []).map((a) => a.address)) : [];
+    const base = phoneNames([host], ips);
+    if (hostAllowed(hostHeader, port, base)) return { names: base };
+    // a Tailscale MagicDNS name (cached, asked only when the cheap check failed)
+    const tail = await (opts.tailnetName ?? tailnetName)().catch(() => null);
+    if (tail) {
+      const withTail = phoneNames([host], [...ips, tail]);
+      if (hostAllowed(hostHeader, port, withTail)) return { names: withTail };
+    }
+    const extra = opts.extraHosts ?? extraAllowedHosts();
+    if (extra.length && proxyHostAllowed(hostHeader, extra)) return { names: extra, proxyHost: true };
+    return null;
+  };
+  const isLocalPeer = (server: Server<WsData>, req: Request) => isLocal(server.requestIP(req)?.address);
+  const isManagePeer = (server: Server<WsData>, req: Request) =>
+    isLocalPeer(server, req) || !!manageAuth.verify(manageCookieToken(req.headers.get("cookie")));
+  const guardLocal = async (server: Server<WsData>, req: Request, kind: { upload?: boolean; hook?: boolean; strictLocal?: boolean } = {}): Promise<Response | null> => {
     // a browser opening a page here from another machine gets a readable HTML page; the JSON API keeps JSON
     const refuse = (error: string): Response => {
       const path = new URL(req.url).pathname;
@@ -722,20 +771,21 @@ export async function startServer(opts: StartOptions = {}) {
       const html = forbiddenPage(server.port as number, pickLanguage(layout.theme?.language, req.headers.get("accept-language")));
       return new Response(req.method === "HEAD" ? null : html, { status: 403, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     };
-    if (!isLocal(server.requestIP(req)?.address)) return refuse("forbidden: localhost only");
-    const why = localRequestError({ port: server.port as number, method: req.method, headers: req.headers, ...kind });
+    const port = server.port as number;
+    if (isLocal(server.requestIP(req)?.address)) {
+      const localWhy = localRequestError({ port, method: req.method, headers: req.headers, ...kind });
+      if (!localWhy) return null;
+      if (kind.hook || kind.strictLocal || !manageAuth.verify(manageCookieToken(req.headers.get("cookie")))) return refuse(localWhy);
+    } else {
+      if (kind.hook || kind.strictLocal || !manageAuth.verify(manageCookieToken(req.headers.get("cookie")))) return refuse("forbidden: localhost only");
+    }
+    const allowed = await allowedRemoteNames(req.headers.get("host"), port);
+    const why = allowed ? localRequestError({ port, method: req.method, headers: req.headers, names: allowed.names, proxyHost: allowed.proxyHost, ...kind }) : "forbidden: bad Host";
     return why ? refuse(why) : null;
   };
-  const isLocalPeer = (server: Server<WsData>, req: Request) => isLocal(server.requestIP(req)?.address);
   /** Phone-facing routes: only names that really are this machine (LAN IP, .local, localhost); other Hosts are rebinding. */
   const guardPhone = async (server: Server<WsData>, req: Request): Promise<Response | null> => {
-    const host = await (opts.hostName ?? localHostName)().catch(() => "");
-    const port = server.port as number;
-    const ips = opts.interfaces ? Object.values(opts.interfaces()).flatMap((l) => (l ?? []).map((a) => a.address)) : [];
-    if (hostAllowed(req.headers.get("host"), port, phoneNames([host], ips))) return null;
-    // a Tailscale MagicDNS name (cached, asked only when the cheap check failed)
-    const tail = await (opts.tailnetName ?? tailnetName)().catch(() => null);
-    return tail && hostAllowed(req.headers.get("host"), port, phoneNames([host], [...ips, tail])) ? null : json({ error: "forbidden: bad Host" }, 403);
+    return (await allowedRemoteNames(req.headers.get("host"), server.port as number)) ? null : json({ error: "forbidden: bad Host" }, 403);
   };
 
   async function readBody(req: Request): Promise<any> {
@@ -787,13 +837,13 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/apps" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         return json(await icons.listApps());
       }
       if (path === "/api/layout/assets" && req.method === "POST") {
         // the assets map the phone would get for this (unsaved) layout, so the management preview can draw every icon
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const body = await readBody(req);
         let l: Layout;
@@ -801,7 +851,7 @@ export async function startServer(opts: StartOptions = {}) {
         return json(await layoutAssetsAll(l));
       }
       if (path === "/api/apps/icon" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const id = url.searchParams.get("bundleId") ?? "";
         if (!BUNDLE_ID_RE.test(id)) return json({ error: "invalid bundleId" }, 400);
@@ -809,7 +859,7 @@ export async function startServer(opts: StartOptions = {}) {
         return png ? new Response(png as unknown as BodyInit, { headers: { "content-type": "image/png", "cache-control": "private, max-age=3600" } }) : json({ error: "no icon" }, 404);
       }
       if (path === "/api/icons/catalog" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         if (!CATALOG) return json({ error: "catalog not embedded" }, 404);
         const headers: Record<string, string> = { "content-type": CATALOG.type, "cache-control": "public, max-age=604800", vary: "accept-encoding" };
@@ -820,7 +870,7 @@ export async function startServer(opts: StartOptions = {}) {
         return new Response(Bun.file(CATALOG.path), { headers });
       }
       if (path === "/api/icons" && req.method === "POST") {
-        const denied = guardLocal(server, req, { upload: true });
+        const denied = await guardLocal(server, req, { upload: true });
         if (denied) return denied;
         const type = (req.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
         if (type !== "image/png" && type !== "image/jpeg") { await drainBody(req); return json({ error: "content-type must be image/png or image/jpeg" }, 415); }
@@ -834,7 +884,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
       const imgRoute = path.match(/^\/api\/icons\/img\/([^/]+)$/);
       if (imgRoute) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const id = imgRoute[1]!;
         if (!IMG_ID_RE.test(id)) return json({ error: "invalid id" }, 400);
@@ -852,7 +902,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/sounds" && req.method === "POST") {
-        const denied = guardLocal(server, req, { upload: true });
+        const denied = await guardLocal(server, req, { upload: true });
         if (denied) return denied;
         const type = (req.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
         if (!SOUND_TYPES.includes(type)) return json({ error: "content-type must be audio/mpeg, audio/mp4, audio/wav, audio/aac or audio/ogg" }, 415);
@@ -869,13 +919,13 @@ export async function startServer(opts: StartOptions = {}) {
         }
       }
       if (path === "/api/sounds" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         return json((await sounds.list()).map(({ id, name, durationMs, size, createdAt }) => ({ id, name, durationMs, size, createdAt })));
       }
       const sndApi = path.match(/^\/api\/sounds\/([^/]+)$/);
       if (sndApi && (req.method === "PATCH" || req.method === "DELETE")) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const id = decodeURIComponent(sndApi[1]!);
         if (!SOUND_ID_HEX.test(bareId(id))) return json({ error: "invalid id" }, 400);
@@ -890,8 +940,8 @@ export async function startServer(opts: StartOptions = {}) {
       }
       const camFile = camPhone.exec(path);
       if (camFile && req.method === "GET") {
-        // Home Assistant camera stills (D7): paired phones, for cameras that are on the layout; this computer (the preview) for any
-        const local = isLocalPeer(server, req);
+        // Home Assistant camera stills (D7): paired phones, for cameras that are on the layout; this computer / unlocked manage browser (the preview) for any
+        const local = isManagePeer(server, req);
         if (!local && !(await pairing.findDevice(cookieToken(req.headers.get("cookie")) || url.searchParams.get("token")))) return json({ error: "unauthorized" }, 401);
         const id = camFile[1]!;
         if (!CAMERA_ENTITY_RE.test(id) || (!local && !cameraTiles(layout).has(id))) return json({ error: "that camera is not on the layout" }, 404);
@@ -906,8 +956,8 @@ export async function startServer(opts: StartOptions = {}) {
       }
       const sndFile = path.match(/^\/sounds\/([^/]+)$/);
       if (sndFile && (req.method === "GET" || req.method === "HEAD")) {
-        // paired phones (token or cookie) and this computer
-        if (!isLocalPeer(server, req)) {
+        // paired phones (token or cookie) and this computer / unlocked manage browser
+        if (!isManagePeer(server, req)) {
           const device = await pairing.findDevice(url.searchParams.get("token") || cookieToken(req.headers.get("cookie")));
           if (!device) return json({ error: "unauthorized" }, 401);
         }
@@ -930,12 +980,12 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/layout/history" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         return json(await history.list());
       }
       if (path === "/api/layout/undo" && req.method === "POST") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const prev = await history.undo();
         if (!prev) return json({ error: "nothing to undo" }, 409);
@@ -950,7 +1000,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/layout") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         if (req.method === "GET") return json(layout);
         if (req.method === "PUT") {
@@ -973,17 +1023,17 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/android" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         return json(url.searchParams.get("peek") === "1" ? androidUsb().peek() : await androidUsb().status());
       }
       if (path === "/api/android/adb" && req.method === "POST") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         try { return json({ ok: true, adb: await androidUsb().installAdb() }); } catch (e: any) { return json({ ok: false, error: String(e?.message ?? e) }, 502); }
       }
       if (path === "/api/android/setup" && req.method === "POST") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const body = await readBody(req);
         const r = await androidUsb().setup(String(body?.serial ?? ""), { stayAwake: body?.stayAwake === true, battery: body?.battery === true });
@@ -991,7 +1041,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
       if (path === "/api/android/forget" && req.method === "POST") {
         // the tray's pairing window: remove a phone set up over USB, by its adb serial
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const body = await readBody(req);
         const serial = String(body?.serial ?? "");
@@ -1005,7 +1055,7 @@ export async function startServer(opts: StartOptions = {}) {
         return json({ app: "nookdeck", name: await (opts.hostName ?? localHostName)().catch(() => ""), version: aboutInfo().version, id: await computerId() });
       }
       if (path === "/api/devices" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const devices = await loadDevices();
         const online = new Set([...sockets].map((s) => s.data.deviceId));
@@ -1016,7 +1066,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/devices/reload" && req.method === "POST") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         let target: string | undefined;
         const raw = (await req.text()).trim();
@@ -1039,7 +1089,7 @@ export async function startServer(opts: StartOptions = {}) {
 
       const m = path.match(/^\/api\/devices\/([^/]+)$/);
       if (m && req.method === "DELETE") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const id = decodeURIComponent(m[1]);
         if (!(await forgetDevice((d) => d.id === id))) return json({ error: "not found" }, 404);
@@ -1047,7 +1097,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/hooks/permission" && req.method === "POST") {
-        const denied = guardLocal(server, req, { hook: true });
+        const denied = await guardLocal(server, req, { hook: true });
         if (denied) return denied;
         if (!secretMatches((req.headers.get("x-nookdeck-hook") ?? req.headers.get("x-phonedesk-hook")), hookSecret)) return json({ error: "bad hook secret" }, 401);
         const input = parseHookInput(await readBody(req));
@@ -1058,7 +1108,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/hooks/question" && req.method === "POST") {
-        const denied = guardLocal(server, req, { hook: true });
+        const denied = await guardLocal(server, req, { hook: true });
         if (denied) return denied;
         if (!secretMatches((req.headers.get("x-nookdeck-hook") ?? req.headers.get("x-phonedesk-hook")), hookSecret)) return json({ error: "bad hook secret" }, 401);
         const input = parseQuestionInput(await readBody(req));
@@ -1073,7 +1123,7 @@ export async function startServer(opts: StartOptions = {}) {
 
       // busy / idle / waiting as the tools themselves report it (Grok hooks, the OpenCode 1.x plugin)
       if (path === "/api/hooks/state" && req.method === "POST") {
-        const denied = guardLocal(server, req, { hook: true });
+        const denied = await guardLocal(server, req, { hook: true });
         if (denied) return denied;
         if (!secretMatches((req.headers.get("x-nookdeck-hook") ?? req.headers.get("x-phonedesk-hook")), hookSecret)) return json({ error: "bad hook secret" }, 401);
         const b = await readBody(req);
@@ -1091,7 +1141,7 @@ export async function startServer(opts: StartOptions = {}) {
       // ----- plugin registry (read, install a reviewed plugin, README) -----
       const regRoute = /^\/api\/plugins\/(registry|install-from-registry)(?:\/([^/]+)\/(readme|manifest))?$/.exec(path);
       if (regRoute) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const fail = (err: unknown) => json({ error: err instanceof Error ? err.message : String(err) }, err instanceof PluginError ? err.status : 400);
         try {
@@ -1133,8 +1183,8 @@ export async function startServer(opts: StartOptions = {}) {
         let rel = "";
         try { rel = decodeURIComponent(themeFile[2]!); } catch { return json({ error: "not found" }, 404); }
         const fid = decodeURIComponent(themeFile[1]!);
-        // a pack that is only in the preview cache (not installed) is served to this computer only: the manage page's live preview
-        const f = themeStore.has(fid) ? await themeStore.file(fid, rel) : isLocalPeer(server, req) ? await themePreviews.file(fid, rel) : null;
+        // a pack that is only in the preview cache (not installed) is served to this computer / unlocked manage browser: the manage page's live preview
+        const f = themeStore.has(fid) ? await themeStore.file(fid, rel) : isManagePeer(server, req) ? await themePreviews.file(fid, rel) : null;
         if (!f) return json({ error: "not found" }, 404);
         const ext = rel.slice(rel.lastIndexOf(".") + 1).toLowerCase();
         return new Response(req.method === "HEAD" ? null : (f.bytes as unknown as BodyInit), { headers: { "content-type": isLicenseFile(rel) ? "text/plain; charset=utf-8" : THEME_MIME[ext] ?? "application/octet-stream", "x-content-type-options": "nosniff", "content-security-policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "cache-control": "private, max-age=300" } });
@@ -1142,7 +1192,7 @@ export async function startServer(opts: StartOptions = {}) {
       const themeRoute = /^\/api\/themes(?:\/(install|export)|\/([^/]+)(?:\/(apply|css|fork|preview))?)?$/.exec(path);
       if (themeRoute) {
         const phoneCss = themeRoute[3] === "css" && req.method === "GET"; // the stylesheet is read by phones too
-        const denied = phoneCss ? null : guardLocal(server, req);
+        const denied = phoneCss ? null : await guardLocal(server, req);
         if (denied) return denied;
         const failT = (err: unknown) => json({ error: err instanceof Error ? err.message : String(err) }, err instanceof PluginError ? err.status : 400);
         try {
@@ -1249,7 +1299,7 @@ export async function startServer(opts: StartOptions = {}) {
             // phones load this stylesheet; it is checked and scoped when served
             if (!isLocalPeer(server, req)) { const d = await guardPhone(server, req); if (d) return d; }
             const cid = decodeURIComponent(tid);
-            if (!themeStore.has(cid) && isLocalPeer(server, req) && (await themePreviews.has(cid))) {
+            if (!themeStore.has(cid) && isManagePeer(server, req) && (await themePreviews.has(cid))) {
               const pcss = await themePreviews.css(cid, url.searchParams.get("variant") ?? undefined);
               return new Response(pcss, { headers: { "content-type": "text/css; charset=utf-8", "x-content-type-options": "nosniff", "cache-control": "no-cache" } });
             }
@@ -1263,7 +1313,7 @@ export async function startServer(opts: StartOptions = {}) {
       // ----- plugins -----
       const pluginRoute = /^\/api\/plugins(?:\/([^/]+)(?:\/(grant|enabled|settings|options|process|logs|restart|stop|reload|update))?)?$/.exec(path);
       if (pluginRoute) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const [, pid, sub] = pluginRoute;
         const fail = (err: unknown) => json({ error: err instanceof Error ? err.message : String(err) }, err instanceof PluginError ? err.status : 400);
@@ -1326,30 +1376,30 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/about" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         return json(aboutInfo());
       }
       if (path === "/api/screenshot-tools" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const installed = installedScreenshotApps(platform.id, process.env, userHome());
         return json({ os: platform.id, tools: screenshotToolsFor(platform.id), installed, auto: automaticScreenshotTool(installed) });
       }
       if (path === "/api/update" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         return json(await updates.get(layout.theme?.updateCheck !== false, url.searchParams.get("refresh") === "1"));
       }
       if (path === "/api/platform" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         // what the management page needs to show the right key names: layouts always store cmd / option
         return json({ id: platform.id, label: platform.label, keyNames: platform.keyNames });
       }
       if (path === "/api/report" && req.method === "GET") {
         // "Report a problem" on the manage page: a masked Markdown report for a GitHub issue (see report.ts)
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const about = aboutInfo();
         const devices = await loadDevices().catch(() => []);
@@ -1376,13 +1426,13 @@ export async function startServer(opts: StartOptions = {}) {
         return json({ title: `[${about.version}] ${platform.label}: `, markdown, repo: about.repo });
       }
       if (path === "/api/doctor" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         return json(await doctorReport(new URL(req.url).searchParams.get("fresh") === "1"));
       }
       if (path === "/api/doctor/open" && req.method === "POST") {
         // opens the System Settings pane of one check (the "Open Settings" button); only panes the report itself names
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const body = await readBody(req);
         const id = String(body?.id ?? "");
@@ -1393,7 +1443,7 @@ export async function startServer(opts: StartOptions = {}) {
         return json({ ok: true, url });
       }
       if (path === "/api/doctor/request" && req.method === "POST") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const body = await readBody(req);
         const what = describeRequest(String(body?.id ?? ""));
@@ -1418,7 +1468,7 @@ export async function startServer(opts: StartOptions = {}) {
 
       // ----- several Claude accounts / Codex profiles: list, add, rename, remove (manage page only; folders never reach phones) -----
       if (path === "/api/ai/accounts" || path.startsWith("/api/ai/accounts/")) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const listing = () => {
           const snap = hub.snapshot();
@@ -1455,7 +1505,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/integrations" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         // The management page is not a paired phone, so it never triggers the WS-driven refresh: refresh here
         // (refreshQuotas keeps its own 5 min cache, so reloading the page does not hammer the providers).
@@ -1486,7 +1536,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/integrations/opencode/plugin" && (req.method === "POST" || req.method === "DELETE")) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const file = opts.opencodePluginFile ?? pluginPath();
         try {
@@ -1499,7 +1549,7 @@ export async function startServer(opts: StartOptions = {}) {
         }
       }
       if (path === "/api/integrations/grok/hook" && (req.method === "POST" || req.method === "DELETE")) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const file = opts.grokHookFile ?? grokHookFile();
         try {
@@ -1512,7 +1562,7 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/integrations/claude/ask-hook" && (req.method === "POST" || req.method === "DELETE" || req.method === "PUT")) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const file = pathFor("claude");
         try {
@@ -1530,7 +1580,7 @@ export async function startServer(opts: StartOptions = {}) {
 
       const hookRoute = path.match(/^\/api\/integrations\/(claude|codex)\/hook$/);
       if (hookRoute && (req.method === "POST" || req.method === "DELETE")) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const tool = hookRoute[1] as HookTool;
         const file = pathFor(tool);
@@ -1545,7 +1595,7 @@ export async function startServer(opts: StartOptions = {}) {
       // ---- webhooks: Bearer key from the LAN, or the usual localhost rules ----
       const hookAuth = async (): Promise<Response | null> => {
         if (await webhookKey.check(req.headers.get("authorization"))) return guardPhone(server, req);
-        if (isLocalPeer(server, req)) return guardLocal(server, req);
+        if (isLocalPeer(server, req)) return await guardLocal(server, req);
         return json({ error: "unauthorized: send Authorization: Bearer <webhook key>" }, 401);
       };
       const pushRoute = path.match(/^\/api\/push\/([^/]+)$/);
@@ -1589,7 +1639,7 @@ export async function startServer(opts: StartOptions = {}) {
         return json({ ok: true, ...onair.snapshot() });
       }
       if ((path === "/api/onair" && req.method === "GET") || path === "/api/onair/settings") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         if (path === "/api/onair/settings" && req.method !== "PUT") return json({ error: "method not allowed" }, 405);
         if (req.method === "PUT") {
@@ -1599,7 +1649,7 @@ export async function startServer(opts: StartOptions = {}) {
         return json({ ...(await onair.current()), settings: onair.settings() });
       }
       if (path === "/api/webhooks" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const key = await webhookKey.get();
         const info = await pairingInfo();
@@ -1610,25 +1660,25 @@ export async function startServer(opts: StartOptions = {}) {
         });
       }
       if (path === "/api/webhooks/key/rotate" && req.method === "POST") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const key = await webhookKey.rotate();
         return json({ ok: true, key, keyMasked: WebhookKey.mask(key) });
       }
       if (path === "/api/notifications" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         return json(notes.list());
       }
       if (path === "/api/weather/geocode" && req.method === "GET") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         try { return json(await weather.geocode(url.searchParams.get("q") ?? "")); }
         catch (err: any) { return json({ error: err?.message ?? String(err) }, 502); }
       }
 
       if (path.startsWith("/api/hass/")) {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         if (!hassClient) return json({ error: "Home Assistant client is not available" }, 501);
         const sub = path.slice("/api/hass/".length);
@@ -1668,7 +1718,9 @@ export async function startServer(opts: StartOptions = {}) {
           // Sign in with Home Assistant (OAuth): the token itself is never in any answer
           if (sub === "login" && req.method === "POST") {
             const b = await readBody(req);
-            const origin = `http://127.0.0.1:${server.port}`;
+            const host = req.headers.get("host");
+            const proto = req.headers.get("x-forwarded-proto") === "https" ? "https" : "http";
+            const origin = !isLocalPeer(server, req) && host ? `${proto}://${host}` : `http://127.0.0.1:${server.port}`;
             return json(hassClient.oauth!.login(b?.url, origin));
           }
           if (sub === "status" && req.method === "GET") return json(await hassClient.oauthStatus());
@@ -1689,12 +1741,84 @@ export async function startServer(opts: StartOptions = {}) {
       }
 
       if (path === "/api/pairing" || path === "/api/pairing/regenerate") {
-        const denied = guardLocal(server, req);
+        const denied = await guardLocal(server, req);
         if (denied) return denied;
         const regen = path.endsWith("/regenerate");
         if (regen ? req.method !== "POST" : req.method !== "GET") return json({ error: "method not allowed" }, 405);
         if (regen) pairing.regenerate();
         return json(await pairingInfo(url.searchParams.get("all") === "1"));
+      }
+
+      if (path === "/api/manage/unlock" && req.method === "POST") {
+        // Strictly loopback-only: only someone with local shell access (e.g. `nookdeck manage`) may mint an unlock link.
+        const denied = await guardLocal(server, req, { strictLocal: true });
+        if (denied) return denied;
+        const all = url.searchParams.get("all") === "1";
+        const minted = manageAuth.mintUnlock();
+        const info = await pairingInfo(all);
+        const addresses = info.addresses.map((a) => ({ ...a, url: `http://${a.host}:${info.port}/manage/?unlock=${minted.token}` }));
+        for (const h of opts.extraHosts ?? extraAllowedHosts()) {
+          if (!addresses.some((a) => a.host.toLowerCase() === h)) {
+            addresses.push({ id: `host:${h}`, kind: "lan", label: "Custom host", host: h, url: `https://${h}/manage/?unlock=${minted.token}` });
+          }
+        }
+        return json({
+          token: minted.token,
+          expiresAt: minted.expiresAt,
+          expiresIn: minted.expiresIn,
+          addresses,
+          defaultAddress: info.defaultAddress,
+          url: `http://${info.lanIp}:${info.port}/manage/?unlock=${minted.token}`,
+          urlLocal: `http://${info.host}.local:${info.port}/manage/?unlock=${minted.token}`,
+          port: info.port,
+        });
+      }
+      if (path === "/api/manage/sessions") {
+        const denied = await guardLocal(server, req, { strictLocal: true });
+        if (denied) return denied;
+        if (req.method === "GET") {
+          const sessions = manageAuth.list();
+          return json({ count: sessions.length, sessions });
+        }
+        if (req.method === "DELETE") {
+          const revoked = await manageAuth.revokeAll();
+          return json({ ok: true, ...revoked });
+        }
+        return json({ error: "method not allowed" }, 405);
+      }
+      if (path === "/api/manage/logout" && req.method === "POST") {
+        const denied = await guardLocal(server, req);
+        if (denied) return denied;
+        const tok = manageCookieToken(req.headers.get("cookie"));
+        if (tok) await manageAuth.revokeSession(tok);
+        return new Response(JSON.stringify({ ok: true }), {
+          headers: { "content-type": "application/json", "set-cookie": clearManageCookie(), "cache-control": "no-store" },
+        });
+      }
+
+      if ((path === "/manage" || path === "/manage/") && req.method === "GET" && url.searchParams.has("unlock")) {
+        const bad = await guardPhone(server, req);
+        if (bad) return bad;
+        const tok = url.searchParams.get("unlock");
+        const label = peer ? plainIp(peer) : undefined;
+        const redeemed = await manageAuth.redeemUnlock(tok, label);
+        if (redeemed) {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              location: "/manage/",
+              "set-cookie": manageCookie(redeemed.sessionToken, redeemed.maxAgeSec),
+              "cache-control": "no-store",
+              "referrer-policy": "no-referrer",
+            },
+          });
+        }
+        // Already authorized in this browser (e.g. Back button or reload on the old ?unlock= URL): strip query cleanly.
+        if (!(await guardLocal(server, req))) {
+          return new Response(null, { status: 302, headers: { location: "/manage/", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+        }
+        const html = forbiddenPage(server.port as number, pickLanguage(layout.theme?.language, req.headers.get("accept-language")));
+        return new Response(html, { status: 403, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
       }
 
       if (path === "/editor" || path === "/editor/") {
@@ -1705,7 +1829,7 @@ export async function startServer(opts: StartOptions = {}) {
         const asset = resolveAsset(path);
         if (asset) {
           if (asset.localOnly) {
-            const denied = guardLocal(server, req);
+            const denied = await guardLocal(server, req);
             if (denied) return denied;
           } else {
             const bad = await guardPhone(server, req);
@@ -1765,6 +1889,7 @@ export async function startServer(opts: StartOptions = {}) {
         if (hassClient) send(ws, { type: "hass", entities: hassClient.snapshot(), connected: hassClient.connected() });
         send(ws, onair.snapshot());
         syncOnAirNeed();
+        syncFrontAppNeed();
         if (themeOverride) send(ws, { type: "theme-override", mode: themeOverride });
         { const pi = pluginRuntime.snapshot(); if (Object.keys(pi).length) send(ws, { type: "plugin", items: pi }); }
         pluginRuntime.setActive(true);
@@ -1890,6 +2015,7 @@ export async function startServer(opts: StartOptions = {}) {
       close(ws, code, reason) {
         sockets.delete(ws);
         syncOnAirNeed();
+        syncFrontAppNeed();
         if (unusualClose(code)) {
           console.error(`websocket closed by device ${ws.data.deviceId ?? "?"}: ${code}${reason ? " " + reason : ""}`);
           drops.add({ at: Date.now(), code, reason: String(reason ?? "").slice(0, 120), device: ws.data.deviceId ?? "?" });
@@ -1924,6 +2050,7 @@ export async function startServer(opts: StartOptions = {}) {
       player.stopAll();
       stopCtl.abort();
       clearInterval(rulesTimer);
+      if (frontAppTimer) clearInterval(frontAppTimer);
       if (weatherTimer) clearInterval(weatherTimer);
       pushes.close();
       unsubHass?.();

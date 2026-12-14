@@ -652,7 +652,7 @@ export function Tile(props: {
     else props.onPress(page, item)
   }
   const onAirTap = !props.preview && item.kind === 'widget' && item.widget === 'onair' && !!item.action
-  const tappable = !props.preview && item.kind === 'widget' && (item.widget === 'cpu' || item.widget === 'memory')
+  const tappable = !props.preview && item.kind === 'widget' && (item.widget === 'cpu' || item.widget === 'memory' || item.widget === 'processes')
   if (item.kind === 'widget') {
     return (
       <div
@@ -682,6 +682,7 @@ export function Tile(props: {
           stats={stats}
           hist={props.hist}
           media={props.media}
+          mediaApp={item.media && item.media.app ? item.media.app : undefined}
           last={props.last}
           tw={props.tw}
           th={props.th}

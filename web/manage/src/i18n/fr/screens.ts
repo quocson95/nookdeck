@@ -198,4 +198,6 @@ export const FR_SCREENS: Record<string, string> = {
   "Wi-Fi": "Wi-Fi",
   "Scan the QR code or open the link on a phone signed in to the same Tailscale network.": "Scannez le code QR ou ouvrez le lien sur un téléphone connecté au même réseau Tailscale.",
   "Scan the QR code or open the link on a phone that can reach this address.": "Scannez le code QR ou ouvrez le lien sur un téléphone pouvant accéder à cette adresse.",
+  "Top CPU": "Processus CPU",
+  "Top processes using CPU": "Processus utilisant le plus le CPU",
 };
