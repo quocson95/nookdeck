@@ -61,6 +61,7 @@ export const STATIC_ENTRIES: PaletteEntry[] = [
   { key: "w-uptime", group: "widget", path: ["System"], label: "Uptime", icon: "clock", size: [2, 1], tags: "uptime", make: () => widget("uptime") },
   { key: "w-net", group: "widget", path: ["System"], label: "Network", icon: "wifi", size: [2, 1], tags: "network", make: () => widget("network") },
   { key: "w-load", group: "widget", path: ["System"], label: "System load", icon: "activity", size: [2, 1], tags: "load", make: () => widget("load") },
+  { key: "w-procs", group: "widget", path: ["System"], label: "Top CPU", hint: "Top processes using CPU", icon: "cpu", size: [2, 2], tags: "cpu processes top usage", make: () => widget("processes") },
   { key: "w-np", group: "widget", path: ["Media"], label: "Now playing", icon: "music3", size: [4, 2], tags: "now playing music", make: () => widget("nowplaying") },
 
   quota("claude", "Claude", "#d97757"),

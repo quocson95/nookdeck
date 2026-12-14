@@ -13,7 +13,7 @@ import { EntityTile } from './entity'
 import { CameraTile } from './camera'
 import { NotificationsTile, ValueTile } from './automation'
 import { WeatherTile } from './weather-tile'
-import { StatTile } from './stats-tile'
+import { ProcessesTile, StatTile } from './stats-tile'
 import { AnimatedNumber, BAND_COLOR, DeltaPill, Gauge, type Band } from './knowns'
 import { tint, chartColor } from './theme'
 import type { AiData, ClockOptions, MetricOptions, QuotaOptions, EntityOptions, WeatherOptions, PushOptions, WeatherData, PushedValue, Notice, HassEntity, IconAssets, Media, MediaCommand, Stats, WidgetKind } from './types'
@@ -36,7 +36,8 @@ const GB = 1024 * 1024 * 1024
 
 /** A built-in metric's own colour: the theme's chart colours in order when it has them. */
 export function naturalColor(kind: string): string | undefined {
-  return chartColor(['cpu', 'gpu', 'memory', 'network', 'load', 'uptime'].indexOf(kind), DEFAULT_COLOR[kind])
+  const slot = kind === 'processes' ? 0 : ['cpu', 'gpu', 'memory', 'network', 'load', 'uptime'].indexOf(kind)
+  return chartColor(slot, DEFAULT_COLOR[kind])
 }
 /** One calm accent per metric (mid tones that read on the dark and the light tile); state colours stay for state. */
 export const DEFAULT_COLOR: { [k: string]: string } = {
@@ -47,6 +48,7 @@ export const DEFAULT_COLOR: { [k: string]: string } = {
   load: '#6fae8c',
   uptime: '#7c9fd0',
   clock: '#8b8b94',
+  processes: '#4fb3a6',
 }
 const LABEL: { [k: string]: string } = {
   clock: 'Clock',
@@ -139,6 +141,7 @@ export function Widget(props: WidgetProps) {
   if (props.kind === 'nowplaying') return <NowPlayingTile media={props.media} last={props.last} mediaApp={props.mediaApp} stats={props.stats} tw={props.tw} th={props.th} scale={props.scale} showLabel={props.showLabel} textColor={props.textColor} onMedia={props.onMedia} onVolume={props.onVolume} />
   if (props.kind === 'quota') return <QuotaWidget {...(props as AiWidgetProps)} />
   if (props.kind === 'sessions') return <SessionsWidget {...(props as AiWidgetProps)} />
+  if (props.kind === 'processes') return <ProcessesTile s={props.stats} tw={props.tw} th={props.th} showLabel={props.showLabel} label={t('Top CPU').toUpperCase()} color={props.color || naturalColor('processes') || '#4fb3a6'} textColor={props.textColor} preview={props.preview} />
   return <Metric {...props} />
 }
 

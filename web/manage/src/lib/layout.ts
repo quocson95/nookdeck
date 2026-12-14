@@ -90,7 +90,7 @@ export function findFree(page: Page, w = 1, h = 1): { x: number; y: number } | u
 
 /** Preferred size of a widget: big for clock and now-playing, 2x1 for the metrics. */
 export const WIDGET_SIZE: Record<WidgetKind, [number, number]> = {
-  clock: [4, 2], nowplaying: [4, 2], cpu: [2, 1], gpu: [2, 1], memory: [2, 1], uptime: [2, 1], load: [2, 1], network: [2, 1], quota: [2, 2], sessions: [2, 3], entity: [1, 1], weather: [2, 2], value: [2, 1], notifications: [2, 2], plugin: [2, 1], onair: [2, 1],
+  clock: [4, 2], nowplaying: [4, 2], cpu: [2, 1], gpu: [2, 1], memory: [2, 1], uptime: [2, 1], load: [2, 1], network: [2, 1], quota: [2, 2], sessions: [2, 3], entity: [1, 1], weather: [2, 2], value: [2, 1], notifications: [2, 2], plugin: [2, 1], onair: [2, 1], processes: [2, 2],
 };
 
 /** Candidate sizes, largest first, ending with 1x1. */
@@ -355,11 +355,11 @@ export const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", codex:
 
 export const WIDGET_HINT: Record<WidgetKind, string> = {
   clock: "Time and date", nowplaying: "Current track", cpu: "CPU usage (click to see processes)", gpu: "Graphics card load and memory (no data on Linux)", memory: "Memory in use",
-  uptime: "How long this computer has been running", load: "System load", network: "Network speed", quota: "Claude / Codex / Antigravity quota", sessions: "Running AI sessions", entity: "Home Assistant device", weather: "Weather", value: "Value pushed from outside (webhook)", notifications: "Recent notifications", plugin: "Tile from a plugin", onair: "Red while you are live, recording or in a call",
+  uptime: "How long this computer has been running", load: "System load", network: "Network speed", quota: "Claude / Codex / Antigravity quota", sessions: "Running AI sessions", entity: "Home Assistant device", weather: "Weather", value: "Value pushed from outside (webhook)", notifications: "Recent notifications", plugin: "Tile from a plugin", onair: "Red while you are live, recording or in a call", processes: "Top processes using CPU",
 };
 
 export const WIDGET_LABEL: Record<string, string> = {
-  clock: "Clock", cpu: "CPU", gpu: "GPU", memory: "Memory", uptime: "Uptime", load: "System load", network: "Network", nowplaying: "Now playing", quota: "AI quota", sessions: "AI sessions", entity: "Home (Home Assistant)", weather: "Weather", value: "Pushed value", notifications: "Notifications", plugin: "Plugin tile", onair: "On Air",
+  clock: "Clock", cpu: "CPU", gpu: "GPU", memory: "Memory", uptime: "Uptime", load: "System load", network: "Network", nowplaying: "Now playing", quota: "AI quota", sessions: "AI sessions", entity: "Home (Home Assistant)", weather: "Weather", value: "Pushed value", notifications: "Notifications", plugin: "Plugin tile", onair: "On Air", processes: "Top CPU",
 };
 
 export const ACTION_LABEL: Record<ActionType, string> = {

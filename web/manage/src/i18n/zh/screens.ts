@@ -188,4 +188,6 @@ export const ZH_SCREENS: Record<string, string> = {
   "Wi-Fi": "Wi-Fi",
   "Scan the QR code or open the link on a phone signed in to the same Tailscale network.": "请用已登录同一 Tailscale 网络的手机扫描二维码或打开链接。",
   "Scan the QR code or open the link on a phone that can reach this address.": "请用能访问此地址的手机扫描二维码或打开链接。",
+  "Top CPU": "CPU 排行",
+  "Top processes using CPU": "占用 CPU 最多的进程",
 };

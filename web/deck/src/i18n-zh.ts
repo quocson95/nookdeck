@@ -265,4 +265,5 @@ export const ZH: { [en: string]: string } = {
   "1 min": "1 分钟",
   "5 min": "5 分钟",
   "15 min": "15 分钟",
+  "Top CPU": "CPU 排行",
 }
