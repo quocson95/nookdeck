@@ -1,4 +1,4 @@
-import type { DoctorCtx, DoctorItem, Probes } from "../../doctor";
+import { claudeDoctorItem, type DoctorCtx, type DoctorItem, type Probes } from "../../doctor";
 import { t } from "../../i18n";
 
 /** The Windows doctor checks. Each runs a fixed read-only command through `p.run` (never changes anything). */
@@ -159,13 +159,12 @@ export async function startup(p: Probes): Promise<DoctorItem> {
 }
 
 export async function claudeSignIn(p: Probes, ctx: DoctorCtx): Promise<DoctorItem> {
-  const title = t("Claude Code sign-in");
-  const has = p.fileExists(p.claudeCredentialsFile());
-  if (!has) return { id: "keychain-claude", title, status: "missing", detail: t("no Claude Code sign-in found (the quota tile stays empty)"), fix: { text: t("Sign in to Claude Code on this PC.") } };
-  if (!ctx.claude) return { id: "keychain-claude", title, status: "unknown", detail: t("the item exists; not read yet") };
-  if (ctx.claude.pending) return { id: "keychain-claude", title, status: "unknown", detail: t("checking…") };
-  if (ctx.claude.ok) return { id: "keychain-claude", title, status: "ok", detail: t("the item exists and the last read worked") };
-  return { id: "keychain-claude", title, status: "denied", detail: t("the item exists but the last read failed: {why}", { why: ctx.claude.error ?? "?" }), fix: { text: t("Sign in to Claude Code again.") } };
+  return claudeDoctorItem({
+    title: t("Claude Code sign-in"),
+    has: p.fileExists(p.claudeCredentialsFile()),
+    missingFix: t("Sign in to Claude Code on this PC."),
+    deniedFix: t("Sign in to Claude Code again."),
+  }, ctx);
 }
 
 export function haToken(ctx: DoctorCtx): DoctorItem {

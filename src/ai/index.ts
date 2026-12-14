@@ -72,7 +72,7 @@ export const realAiSources = (states?: ToolStates, accounts?: AccountStore): AiS
   const lastClaude = new Map<string, ProviderQuota>(), lastCodex = new Map<string, ProviderQuota>();
   return {
   claude: () => multiAccount({ id: "claude", name: "Claude" }, accounts?.list("claude") ?? defaultRef(claudeDir()), (r, last) =>
-    fetchClaudeQuota(r.isDefault ? {} : { dir: r.dir, keychainService: claudeKeychainService(r.dir, false) }, last), lastClaude),
+    fetchClaudeQuota(r.isDefault ? {} : { dir: r.dir, keychainService: claudeKeychainService(r.dir, false), env: {} }, last), lastClaude),
   codex: () => multiAccount({ id: "codex", name: "Codex" }, accounts?.list("codex") ?? defaultRef(codexDir()), (r) => fetchCodexQuota(r.isDefault ? undefined : r.dir), lastCodex),
   antigravity: (force) => fetchAntigravityQuota(undefined, undefined, undefined, { force }),
   opencode: async () => fetchOpencodeQuota({ version: await detectOpencode() }),
