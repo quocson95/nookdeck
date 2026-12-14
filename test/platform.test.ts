@@ -611,6 +611,16 @@ describe("win32 doctor", () => {
   });
   test("Claude sign-in (credentials file), HA token, service", async () => {
     expect((await run({}, { fileExists: () => false })).by("keychain-claude")).toMatchObject({ status: "missing" });
+    expect((await run({}, { fileExists: () => false }, { claude: { ok: true } })).by("keychain-claude").status).toBe("ok");
+    const { SIGNED_OUT, TOKEN_NO_USAGE_SCOPE, TOKEN_AUTH_UNSUPPORTED } = await import("../src/ai/claude");
+    expect((await run({}, { fileExists: () => false }, { claude: { ok: false, error: SIGNED_OUT } })).by("keychain-claude").status).toBe("missing");
+    const winNoScope = (await run({}, { fileExists: () => false }, { claude: { ok: false, error: TOKEN_NO_USAGE_SCOPE } })).by("keychain-claude");
+    expect(winNoScope.status).toBe("denied");
+    expect(winNoScope.detail).toContain(TOKEN_NO_USAGE_SCOPE);
+    expect((await run({}, { fileExists: () => false }, { claude: { ok: false, error: TOKEN_AUTH_UNSUPPORTED } })).by("keychain-claude")).toMatchObject({
+      status: "ok",
+      detail: TOKEN_AUTH_UNSUPPORTED,
+    });
     expect((await run({}, {}, { claude: { ok: true } })).by("keychain-claude").status).toBe("ok");
     expect((await run({}, {}, { claude: { ok: false, pending: true } })).by("keychain-claude")).toMatchObject({ status: "unknown", detail: "checking…" });
     const st = (o: any) => ({ url: "http://ha:8123", hasToken: true, connected: false, ...o });

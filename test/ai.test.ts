@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fetchClaudeQuota, parseCredentials, parseUsage, readClaudeToken, tokenFingerprint, TOKEN_EXPIRED, UNAUTHORIZED_BACKOFF_MS } from "../src/ai/claude";
+import { fetchClaudeQuota, parseCredentials, parseUsage, readClaudeToken, resetClaudeBackoff, SIGNED_OUT, TOKEN_AUTH_UNSUPPORTED, tokenFingerprint, TOKEN_EXPIRED, TOKEN_NO_USAGE_SCOPE, UNAUTHORIZED_BACKOFF_MS, type ClaudeBackoff } from "../src/ai/claude";
 import { fetchCodexQuota, parseLatestRateLimits, toQuotaWindows } from "../src/ai/codex";
 import { fetchAntigravityQuota, parseAgyUsage } from "../src/ai/antigravity";
 import { claudeNeedsInput, codexNeedsInput, decodeProjectDir, listSessions, projectName, sessionState, summarizeClaudeTail, summarizeCodex } from "../src/ai/sessions";
@@ -74,7 +74,7 @@ describe("claude quota", () => {
   test("read-only: expired tokens are skipped, a 401 backs the token off for 30 min by fingerprint, nothing is refreshed or stored", async () => {
     const calls: string[] = [];
     const net = async (url: string, init: any) => { calls.push(`${init.method ?? "GET"} ${url}`); return new Response("no", { status: 401 }); };
-    const blocked = new Map<string, number>();
+    const blocked = new Map<string, ClaudeBackoff>();
     const stale = JSON.stringify({ claudeAiOauth: { accessToken: "old-tok", refreshToken: "r", expiresAt: 1000, subscriptionType: "pro" } });
     const skip = await fetchClaudeQuota({ readFile: async () => stale, fetch: net as any, now: () => 5000, blocked });
     expect(skip.error).toBe(TOKEN_EXPIRED);
@@ -87,7 +87,7 @@ describe("claude quota", () => {
     expect(fp).toMatch(/^[0-9a-f]{16}$/);
     expect([...blocked.keys()]).toEqual([fp]);
     expect(JSON.stringify([...blocked])).not.toContain("tok-123");
-    expect(blocked.get(fp)).toBe(10_000 + UNAUTHORIZED_BACKOFF_MS);
+    expect(blocked.get(fp)).toEqual({ until: 10_000 + UNAUTHORIZED_BACKOFF_MS });
 
     await fetchClaudeQuota({ readFile: async () => CREDS, fetch: net as any, now: () => 10_000 + UNAUTHORIZED_BACKOFF_MS - 1, blocked });
     expect(calls.length).toBe(1); // still waiting
@@ -96,7 +96,7 @@ describe("claude quota", () => {
     expect(again.error).toBeUndefined();
     expect(blocked.size).toBe(0);
     // a different token is not blocked by the first one
-    blocked.set(fp, Number.MAX_SAFE_INTEGER);
+    blocked.set(fp, { until: Number.MAX_SAFE_INTEGER });
     const other = JSON.stringify({ claudeAiOauth: { accessToken: "tok-other", expiresAt: FUTURE } });
     expect((await fetchClaudeQuota({ readFile: async () => other, fetch: (async () => Response.json(ok)) as any, blocked })).error).toBeUndefined();
   });
@@ -124,6 +124,165 @@ describe("claude quota", () => {
     const boom = await fetchClaudeQuota({ readFile: async () => CREDS, blocked: new Map(), fetch: async () => { throw new Error("offline"); } }, ok);
     expect(boom.windows).toEqual(ok.windows);
     expect(boom.error).toContain("offline");
+  });
+
+  test("CLAUDE_CODE_OAUTH_TOKEN is read from deps.env and settings files when .credentials.json is absent, blanked, or expired", async () => {
+    const dir = "/mock-claude";
+    const blanked = JSON.stringify({ claudeAiOauth: { accessToken: "", refreshToken: "", expiresAt: 0 } });
+    const expired = JSON.stringify({ claudeAiOauth: { accessToken: "old-tok", refreshToken: "r", expiresAt: 1000, subscriptionType: "pro" } });
+    const files = (map: Record<string, string>) => async (p: string) => {
+      if (p in map) return map[p]!;
+      throw new Error("ENOENT");
+    };
+
+    expect(await readClaudeToken({ dir, readFile: files({}), env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-env" }, platform: "linux" })).toEqual({ accessToken: "tok-env" });
+    expect(await readClaudeToken({ dir, readFile: files({ [join(dir, ".credentials.json")]: blanked }), env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-env" }, platform: "linux" })).toEqual({ accessToken: "tok-env" });
+
+    const localAndShared = files({
+      [join(dir, ".credentials.json")]: blanked,
+      [join(dir, "settings.local.json")]: JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-local" } }),
+      [join(dir, "settings.json")]: JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-shared" } }),
+    });
+    expect(await readClaudeToken({ dir, readFile: localAndShared, env: {}, platform: "linux" })).toEqual({ accessToken: "tok-local" });
+
+    const sharedOnly = files({
+      [join(dir, "settings.json")]: JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-shared" } }),
+    });
+    expect(await readClaudeToken({ dir, readFile: sharedOnly, env: {}, platform: "linux" })).toEqual({ accessToken: "tok-shared" });
+
+    const seenAuth: string[] = [];
+    const okFetch = (async (_url: string, init: RequestInit) => {
+      seenAuth.push((init.headers as any).Authorization);
+      return Response.json({ five_hour: { utilization: 25 } });
+    }) as any;
+    const qEnv = await fetchClaudeQuota({ dir, readFile: files({}), env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-env" }, fetch: okFetch, platform: "linux", now: () => 5000 });
+    expect(qEnv.error).toBeUndefined();
+    expect(qEnv.windows[0]!.usedPercent).toBe(25);
+    const qSettings = await fetchClaudeQuota({ dir, readFile: sharedOnly, env: {}, fetch: okFetch, platform: "linux", now: () => 5000 });
+    expect(qSettings.error).toBeUndefined();
+    expect(qSettings.windows[0]!.usedPercent).toBe(25);
+    expect(seenAuth).toEqual(["Bearer tok-env", "Bearer tok-shared"]);
+
+    const expWithSettings = files({
+      [join(dir, ".credentials.json")]: expired,
+      [join(dir, "settings.json")]: JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-override" } }),
+    });
+    expect(await readClaudeToken({ dir, readFile: expWithSettings, env: {}, platform: "linux", now: () => 5000 })).toEqual({ accessToken: "tok-override" });
+    expect(await readClaudeToken({ dir, readFile: files({ [join(dir, ".credentials.json")]: expired }), env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-env-over" }, platform: "linux", now: () => 5000 })).toEqual({ accessToken: "tok-env-over" });
+    const expOnly = await fetchClaudeQuota({ dir, readFile: files({ [join(dir, ".credentials.json")]: expired }), env: {}, fetch: okFetch, platform: "linux", now: () => 5000 });
+    expect(expOnly.error).toBe(TOKEN_EXPIRED);
+    expect(expOnly.status).toBe("needs_login");
+
+    expect(await readClaudeToken({ dir, readFile: files({ [join(dir, ".credentials.json")]: expired }), readKeychain: async () => CREDS, env: {}, platform: "darwin", now: () => 5000 })).toEqual({ accessToken: "tok-123", plan: "Max", expiresAt: FUTURE });
+
+    const prev = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "tok-host-shell";
+    try {
+      expect(await readClaudeToken({ readFile: files({}), platform: "linux" })).toEqual({ accessToken: "tok-host-shell" });
+      expect(await readClaudeToken({ dir, readFile: files({}), env: {}, platform: "linux" })).toBeNull();
+      expect(await readClaudeToken({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-explicit" }, readFile: files({}), platform: "linux" })).toEqual({ accessToken: "tok-explicit" });
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      else process.env.CLAUDE_CODE_OAUTH_TOKEN = prev;
+    }
+  });
+
+  test("403 oauth_scope_insufficient backs off with scopeOnly without needs_login; non-scope 403 still flags needs_login", async () => {
+    const scopeBody = JSON.stringify({
+      type: "error",
+      error: {
+        type: "permission_error",
+        message: "OAuth token does not meet scope requirement user:profile",
+        details: { error_code: "oauth_scope_insufficient" },
+      },
+    });
+    const blocked = new Map<string, ClaudeBackoff>();
+    let fetchCalls = 0;
+    const scopeFetch = (async () => {
+      fetchCalls++;
+      return new Response(scopeBody, { status: 403, headers: { "content-type": "application/json" } });
+    }) as any;
+    const prev: any = { id: "claude", name: "Claude", windows: [{ id: "five_hour", label: "5 hours", usedPercent: 12 }], updatedAt: 1 };
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "tok-no-scope" };
+
+    const first = await fetchClaudeQuota({ env, fetch: scopeFetch, blocked, now: () => 10_000 }, prev);
+    expect(fetchCalls).toBe(1);
+    expect(first.status).toBeUndefined();
+    expect(first.error).not.toBe(TOKEN_EXPIRED);
+    expect(first.error).toBe(TOKEN_NO_USAGE_SCOPE);
+    expect(first.stale).toBe(true);
+    expect(first.windows).toEqual(prev.windows);
+    expect(blocked.get(tokenFingerprint("tok-no-scope"))).toEqual({ until: 10_000 + UNAUTHORIZED_BACKOFF_MS, scopeOnly: true });
+
+    const during = await fetchClaudeQuota({ env, fetch: scopeFetch, blocked, now: () => 10_000 + UNAUTHORIZED_BACKOFF_MS - 1 });
+    expect(fetchCalls).toBe(1);
+    expect(during.status).toBeUndefined();
+    expect(during.error).toBe(TOKEN_NO_USAGE_SCOPE);
+
+    const after = await fetchClaudeQuota({ env, fetch: (async () => Response.json({ five_hour: { utilization: 40 } })) as any, blocked, now: () => 10_000 + UNAUTHORIZED_BACKOFF_MS });
+    expect(after.error).toBeUndefined();
+    expect(after.windows[0]!.usedPercent).toBe(40);
+    expect(blocked.size).toBe(0);
+
+    const nonScope = await fetchClaudeQuota({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-bad-403" }, fetch: (async () => new Response("forbidden", { status: 403 })) as any, blocked, now: () => 10_000 });
+    expect(nonScope.status).toBe("needs_login");
+    expect(nonScope.error).toBe(TOKEN_EXPIRED);
+    expect(blocked.get(tokenFingerprint("tok-bad-403"))).toEqual({ until: 10_000 + UNAUTHORIZED_BACKOFF_MS });
+
+    resetClaudeBackoff();
+    let modCalls = 0;
+    const modFetch = (async () => {
+      modCalls++;
+      return new Response(scopeBody, { status: 403, headers: { "content-type": "application/json" } });
+    }) as any;
+    await fetchClaudeQuota({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-mod-reset" }, fetch: modFetch, now: () => 20_000 });
+    await fetchClaudeQuota({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-mod-reset" }, fetch: modFetch, now: () => 20_001 });
+    expect(modCalls).toBe(1);
+    resetClaudeBackoff();
+    await fetchClaudeQuota({ env: { CLAUDE_CODE_OAUTH_TOKEN: "tok-mod-reset" }, fetch: modFetch, now: () => 20_002 });
+    expect(modCalls).toBe(2);
+    resetClaudeBackoff();
+  });
+
+  test("ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY, and apiKeyHelper without .credentials.json return TOKEN_AUTH_UNSUPPORTED without fetch or needs_login", async () => {
+    const dir = "/mock-claude-api";
+    let fetchCalls = 0;
+    const net = (async () => { fetchCalls++; return Response.json({}); }) as any;
+    const noFiles = async () => { throw new Error("ENOENT"); };
+    const blanked = JSON.stringify({ claudeAiOauth: { accessToken: "", refreshToken: "", expiresAt: 0 } });
+
+    const cases = [
+      { name: "env ANTHROPIC_AUTH_TOKEN", env: { ANTHROPIC_AUTH_TOKEN: "auth-tok" }, readFile: noFiles },
+      { name: "env ANTHROPIC_API_KEY", env: { ANTHROPIC_API_KEY: "sk-ant-api03" }, readFile: noFiles },
+      {
+        name: "settings.json ANTHROPIC_AUTH_TOKEN",
+        env: {},
+        readFile: async (p: string) => (p === join(dir, "settings.json") ? JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "set-auth" } }) : (() => { throw new Error("ENOENT"); })()),
+      },
+      {
+        name: "settings.local.json ANTHROPIC_API_KEY with blanked .credentials.json",
+        env: {},
+        readFile: async (p: string) => (p === join(dir, "settings.local.json") ? JSON.stringify({ env: { ANTHROPIC_API_KEY: "sk-local" } }) : p === join(dir, ".credentials.json") ? blanked : (() => { throw new Error("ENOENT"); })()),
+      },
+      {
+        name: "settings.json apiKeyHelper",
+        env: {},
+        readFile: async (p: string) => (p === join(dir, "settings.json") ? JSON.stringify({ apiKeyHelper: "/usr/local/bin/get-key.sh" }) : (() => { throw new Error("ENOENT"); })()),
+      },
+      {
+        name: "settings.local.json apiKeyHelper",
+        env: {},
+        readFile: async (p: string) => (p === join(dir, "settings.local.json") ? JSON.stringify({ apiKeyHelper: "/usr/local/bin/local-key.sh" }) : (() => { throw new Error("ENOENT"); })()),
+      },
+    ];
+
+    for (const c of cases) {
+      const q = await fetchClaudeQuota({ dir, env: c.env, readFile: c.readFile, fetch: net, platform: "linux", now: () => 5000 });
+      expect(fetchCalls).toBe(0);
+      expect(q.status).toBeUndefined();
+      expect(q.error).toBe(TOKEN_AUTH_UNSUPPORTED);
+      expect(q.error).not.toBe(SIGNED_OUT);
+    }
   });
 });
 

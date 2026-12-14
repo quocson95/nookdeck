@@ -9,6 +9,7 @@ import { join } from "node:path";
 process.env.NOOKDECK_HOME ??= mkdtempSync(join(tmpdir(), "pd-doc-"));
 const D = await import("../src/doctor");
 const I = await import("../src/i18n");
+const C = await import("../src/ai/claude");
 const HI = await import("../src/hooks-install");
 const { startServer } = await import("../src/server");
 const { defaultLayout } = await import("../src/config");
@@ -111,6 +112,17 @@ describe("Keychain, Local Network, Firewall, signature", () => {
     expect(bad).toMatchObject({ status: "denied" });
     expect(bad.detail).toContain("denied by user");
     expect((await run({ outputs: { "security find-generic-password": { code: 44, out: "" } } })).by("keychain-claude")).toMatchObject({ status: "missing", fix: { text: "Sign in to Claude Code on this Mac." } });
+    expect((await run({ outputs: { "security find-generic-password": { code: 44, out: "" } } }, { claude: { ok: false, error: C.SIGNED_OUT } })).by("keychain-claude").status).toBe("missing");
+    const tokenOk = await run({ outputs: { "security find-generic-password": { code: 44, out: "" } } }, { claude: { ok: true } });
+    expect(tokenOk.calls.find((c) => c[0] === "security")).toEqual(["security", "find-generic-password", "-s", "Claude Code-credentials"]);
+    expect(tokenOk.by("keychain-claude").status).toBe("ok");
+    const noScope = (await run({ outputs: { "security find-generic-password": { code: 44, out: "" } } }, { claude: { ok: false, error: C.TOKEN_NO_USAGE_SCOPE } })).by("keychain-claude");
+    expect(noScope.status).toBe("denied");
+    expect(noScope.detail).toContain(C.TOKEN_NO_USAGE_SCOPE);
+    expect((await run({ outputs: { "security find-generic-password": { code: 44, out: "" } } }, { claude: { ok: false, error: C.TOKEN_AUTH_UNSUPPORTED } })).by("keychain-claude")).toMatchObject({
+      status: "ok",
+      detail: C.TOKEN_AUTH_UNSUPPORTED,
+    });
   });
   test("Home Assistant token: n/a without HA, ok, or missing", async () => {
     expect((await run()).by("keychain-hass").status).toBe("n/a");
