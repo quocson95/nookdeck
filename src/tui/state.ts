@@ -213,10 +213,6 @@ function isQuestionLike(v: unknown): v is QuestionRequest {
   );
 }
 
-function isWeatherLike(v: unknown): v is WeatherData {
-  return isObj(v) && isObj(v.now) && isFiniteNum(v.now.temp);
-}
-
 function isPhoneEntityLike(v: unknown): v is PhoneEntity {
   return isObj(v) && typeof v.state === "string" && typeof v.name === "string" && typeof v.domain === "string";
 }
@@ -594,8 +590,9 @@ export function applyWsMessage(state: DeckState, msg: unknown, now: number = Dat
       for (const [id, val] of Object.entries(msg.items)) {
         if (val === null) {
           delete nextWeather[id];
-        } else if (isWeatherLike(val)) {
-          nextWeather[id] = val;
+        } else if (isObj(val)) {
+          const parsed = asWeatherData(val);
+          if (parsed) nextWeather[id] = parsed;
         }
       }
       return { ...state, weather: nextWeather };

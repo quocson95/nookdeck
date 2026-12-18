@@ -52,19 +52,18 @@ function promptPinMasked(hostKey: string, reason?: string): Promise<string | nul
     };
 
     const onData = (chunk: Buffer | string) => {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      for (const ch of text) {
-        if (ch === "\x03" || ch === "\x1b") { finish(null); return; }
-        if (ch === "\r" || ch === "\n") { finish(value.trim()); return; }
-        if (ch === "\x7f" || ch === "\b") {
+      for (const ev of parseTerminalInput(chunk)) {
+        if (ev.kind === "quit" || ev.kind === "esc") { finish(null); return; }
+        if (ev.kind === "activate") { finish(value.trim()); return; }
+        if (ev.kind === "backspace") {
           if (value.length > 0) {
             value = value.slice(0, -1);
             process.stdout.write("\b \b");
           }
           continue;
         }
-        if (ch >= " " && ch !== "\x7f") {
-          value += ch;
+        if (ev.kind === "key" && ev.key.length === 1) {
+          value += ev.key;
           process.stdout.write("*");
         }
       }

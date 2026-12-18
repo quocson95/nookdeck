@@ -602,4 +602,16 @@ describe("resolveActivePage, syncUiWithDeck & reduceUiEvent", () => {
     ui = reduceUiEvent(ui, deck, { kind: "key", key: "p" }, { readOnly: false, cols: 80 }).ui;
     expect(ui.modal).toEqual({ kind: "permission", id: "p9" });
   });
+
+  test("weather normalization fills defaults for partial weather payloads", () => {
+    const deck = applyWsMessage(createDeckState(), {
+      type: "weather",
+      items: { "w-wx": { now: { temp: 24 } } },
+    });
+    expect(deck.weather["w-wx"]).toMatchObject({
+      now: { temp: 24, condition: "", icon: "cloud" },
+      daily: [],
+      tempUnit: "c",
+    });
+  });
 });

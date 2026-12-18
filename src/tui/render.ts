@@ -1226,8 +1226,8 @@ function renderFooter(canvas: Canvas, ui: TuiUiState, readOnly: boolean, now: nu
     return;
   }
   const hints = readOnly
-    ? "Arrows/hjkl:Nav  1-9/Tab:Page  n:Notes  ?:Help  r:Reconnect  q:Quit  [READ-ONLY]"
-    : "Arrows/hjkl:Nav  Enter:Act  1-9/Tab:Page  n:Notes  ?:Help  r:Reconnect  q:Quit";
+    ? "Arrows/hjkl:Nav 1-9/Tab:Page n:Notes ?:Help r:Reconn q:Quit [READ-ONLY]"
+    : "Arrows/hjkl:Nav Enter:Act 1-9/Tab:Page n:Notes ?:Help r:Reconn q:Quit";
   canvas.write(1, y, hints, canvas.cols - 2, { tone: "muted" });
 }
 
