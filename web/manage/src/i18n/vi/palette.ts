@@ -20,6 +20,8 @@ export const VI_PALETTE: Record<string, string> = {
   "Uptime": "Thời gian chạy",
   "Network": "Mạng",
   "System load": "Tải hệ thống",
+  "Top CPU": "Tiến trình CPU",
+  "Top processes using CPU": "Các tiến trình dùng nhiều CPU nhất",
   "Now playing": "Đang phát",
   "Remaining quota": "Hạn mức còn lại",
   "AI sessions": "Phiên AI",
@@ -62,6 +64,7 @@ export const VI_PALETTE: Record<string, string> = {
   // Search tags (the English tag string is also searched)
   "clock time": "clock giờ",
   "cpu processor": "bộ xử lý",
+  "cpu processes top usage": "cpu tiến trình mức dùng",
   "ram memory": "bộ nhớ memory",
   "now playing music": "nhạc now playing",
   "quota usage limit ai": "quota hạn mức ai",

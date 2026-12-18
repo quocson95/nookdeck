@@ -4,7 +4,7 @@ import { linePath, areaPath, type Point } from './charts'
 import { BarSpark, windowSeries } from './metric-charts'
 import { AnimatedNumber, BAND_COLOR, DeltaPill } from './knowns'
 import { tint } from './theme'
-import { axisGutter, axisTops, procShare, shareText, valueEm, barFit, bootAt, labelW, pickFit, textW, chartDomain, coreGroups, gbText, loadBand, loadPerCore, loadText, memParts, minMax, placePoints, statBox, statSize, uptimeText, type StatBox } from './stats-logic'
+import { axisGutter, axisTops, procShare, shareText, valueEm, barFit, bootAt, labelW, pickFit, textW, chartDomain, coreGroups, gbText, loadBand, loadPerCore, loadText, memParts, minMax, placePoints, processesBox, statBox, statSize, uptimeText, type StatBox } from './stats-logic'
 import type { MetricChart, ProcInfo, Stats } from './types'
 import './stats-tile.css'
 
@@ -70,6 +70,13 @@ const SAMPLE_PROCS: ProcInfo[] = [
   { pid: 3, name: 'WindowServer', cpu: 8.3, mem: 0.6 * GB },
   { pid: 4, name: 'nookdeck', cpu: 2.1, mem: 0.2 * GB },
   { pid: 5, name: 'Music', cpu: 1.4, mem: 0.3 * GB },
+  { pid: 6, name: 'Finder', cpu: 1.1, mem: 0.18 * GB },
+  { pid: 7, name: 'Terminal', cpu: 0.9, mem: 0.15 * GB },
+  { pid: 8, name: 'Spotlight', cpu: 0.7, mem: 0.14 * GB },
+  { pid: 9, name: 'Slack', cpu: 0.6, mem: 0.19 * GB },
+  { pid: 10, name: 'Docker', cpu: 0.5, mem: 0.17 * GB },
+  { pid: 11, name: 'Mail', cpu: 0.3, mem: 0.12 * GB },
+  { pid: 12, name: 'Notes', cpu: 0.2, mem: 0.09 * GB },
 ]
 
 function useTop(sort: 'cpu' | 'mem', n: number, preview: boolean): ProcInfo[] | null {
@@ -98,6 +105,74 @@ function useTop(sort: 'cpu' | 'mem', n: number, preview: boolean): ProcInfo[] | 
   return list
 }
 const sortProcs = (l: ProcInfo[], sort: 'cpu' | 'mem') => l.slice().sort((a, b) => (sort === 'cpu' ? b.cpu - a.cpu : b.mem - a.mem))
+
+function ProcRows(props: { rows: ProcInfo[]; mode: 'cpu' | 'mem'; ncpu: number; memTotal?: number; rowH: number; color: string; marginTop?: number }) {
+  const memTotal = props.memTotal || 1
+  return (
+    <div class="pd-sys__procs" style={props.marginTop ? { marginTop: props.marginTop + 'px' } : undefined}>
+      {props.rows.map((r) => {
+        const share = props.mode === 'mem' ? procShare(r.mem, memTotal) : procShare(r.cpu / 100, props.ncpu)
+        return (
+          <div class="pd-sys__proc" key={r.pid} style={{ height: props.rowH + 'px' }}>
+            <span class="pd-sys__pn">{r.name}</span>
+            <span class="pd-sys__pv" data-part="num">
+              {props.mode === 'mem' ? mbOrGb(r.mem) : shareText(share)}
+            </span>
+            <i class="pd-sys__pb" style={{ width: Math.max(2, Math.round(share)) + '%', background: props.color }} />
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+export interface ProcessesTileProps {
+  s: Stats | null
+  tw: number
+  th: number
+  showLabel: boolean
+  label: string
+  color: string
+  textColor?: string
+  preview: boolean
+}
+
+export function ProcessesTile(p: ProcessesTileProps) {
+  const b = processesBox(p.tw, p.th, p.showLabel)
+  const procs = useTop('cpu', Math.max(1, b.rows), p.preview)
+  const ncpu = p.s && p.s.ncpu ? p.s.ncpu : 1
+  const muted = p.textColor || undefined
+  const totalText = b.showTotal && p.s ? Math.round(p.s.cpu) + '%' : ''
+  const labelAvail = totalText ? Math.max(0, b.w - textW(totalText, b.labelPx) - 8) : b.w
+  const headLabel = p.showLabel ? pickFit([p.label, 'CPU'], labelAvail, b.labelPx, labelW) || 'CPU' : ''
+  const rows = procs ? procs.slice(0, b.rows) : []
+  return (
+    <div class={'pd-sys pd-sys--procs pd-sys--' + b.size} style={{ padding: b.pad + 'px' }} data-size-class={b.size === 'mini' ? 'mini' : undefined}>
+      {p.showLabel ? (
+        <div class="pd-sys__phead" style={{ height: b.labelH + 'px' }}>
+          <div class="pd-sys__label" data-part="tile-label" style={{ fontSize: b.labelPx + 'px', color: muted }}>
+            {headLabel}
+          </div>
+          {totalText ? (
+            <>
+              <div class="pd-sys__grow" />
+              <span class="pd-sys__ptot" data-part="num" style={{ fontSize: b.labelPx + 'px', color: muted }}>
+                {totalText}
+              </span>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+      {procs === null ? (
+        <span class="pd-sys__pmsg" style={muted ? { color: muted } : undefined}>{t('Loading...')}</span>
+      ) : procs.length === 0 ? (
+        <span class="pd-sys__pmsg" style={muted ? { color: muted } : undefined}>{t('No data')}</span>
+      ) : rows.length ? (
+        <ProcRows rows={rows} mode="cpu" ncpu={ncpu} rowH={b.rowH} color={p.color} marginTop={b.headGap} />
+      ) : null}
+    </div>
+  )
+}
 
 // ---------- the chart ----------
 
@@ -551,22 +626,7 @@ export function StatTile(p: StatTileProps) {
       {bar}
       <div class="pd-sys__grow" />
       {b.chartH ? chartEl(b.chartH, b.grid) : null}
-      {rows && rows.length ? (
-        <div class="pd-sys__procs" style={{ marginTop: '6px' }}>
-          {rows.map((r) => {
-            const share = m.procs === 'mem' ? procShare(r.mem, memTotal) : procShare(r.cpu / 100, ncpu)
-            return (
-              <div class="pd-sys__proc" key={r.pid} style={{ height: b.rowH + 'px' }}>
-                <span class="pd-sys__pn">{r.name}</span>
-                <span class="pd-sys__pv" data-part="num">
-                  {m.procs === 'mem' ? mbOrGb(r.mem) : shareText(share)}
-                </span>
-                <i class="pd-sys__pb" style={{ width: Math.max(2, Math.round(share)) + '%', background: color }} />
-              </div>
-            )
-          })}
-        </div>
-      ) : null}
+      {rows && rows.length ? <ProcRows rows={rows} mode={m.procs === 'mem' ? 'mem' : 'cpu'} ncpu={ncpu} memTotal={memTotal} rowH={b.rowH} color={color} marginTop={6} /> : null}
     </div>
   )
 }

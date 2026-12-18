@@ -277,3 +277,14 @@ describe("gpu widget", () => {
     expect(validateLayout(page()).pages[0]!.items[0]!.widget).toBe("gpu");
   });
 });
+
+describe("processes widget", () => {
+  const page = (extra: Record<string, unknown> = {}) => ({ version: 1, pages: [{ id: "p", name: "P", columns: 4, rows: 2, items: [{ id: "pr", kind: "widget", widget: "processes", ...extra }] }] }) as any;
+  test("zero-config processes widget validates and strips unrelated options", () => {
+    const it = validateLayout(page()).pages[0]!.items[0]!;
+    expect(it).toMatchObject({ id: "pr", kind: "widget", widget: "processes" });
+    const cleaned = validateLayout(page({ metric: { chart: "bars" }, clock: { style: "flip" } })).pages[0]!.items[0] as any;
+    expect(cleaned.metric).toBeUndefined();
+    expect(cleaned.clock).toBeUndefined();
+  });
+});

@@ -34,6 +34,10 @@ describe("ops", () => {
     expect((run("add_item", l, { page: "nope", kind: "button" }) as any).reason).toContain("no page");
     expect((run("add_item", l, { page: "p", kind: "widget", widget: "bogus" }) as any).ok).toBe(false);
     expect((run("add_item", l, { page: "p", kind: "button", id: "a" }) as any).reason).toContain("already exists");
+    const pr = run("add_item", l, { page: "p", kind: "widget", widget: "processes" }) as any;
+    expect(pr.ok).toBe(true);
+    expect(pr.layout.pages[0].items.at(-1)).toMatchObject({ kind: "widget", widget: "processes", w: 2, h: 2 });
+    expect(validateLayout(pr.layout).pages[0]!.items.at(-1)).toMatchObject({ widget: "processes", w: 2, h: 2 });
   });
 
   test("add_item on a full page is rejected with a readable reason", () => {
@@ -207,6 +211,7 @@ describe("tools against a real (temp) agent", () => {
     }
     expect(await call("get_layout", { pageId: "nope" })).toMatchObject({ isError: true });
     expect((await call("list_widgets")).text).toContain("clock 4x2");
+    expect((await call("list_widgets")).text).toContain("processes 2x2");
     expect((await call("list_apps", { query: "saf" })).text).toBe("Safari  app:com.apple.Safari");
     const s = await call("search_icons", { query: "home", limit: 5 });
     expect(s.text.split("\n")[0]).toStartWith("home ");

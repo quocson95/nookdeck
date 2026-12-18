@@ -1099,6 +1099,16 @@ function buildTileRender(
       break;
     }
 
+    case "processes": {
+      title = "PROCESSES";
+      if (!stats) {
+        lines.push({ text: "Top CPU", tone: "muted" });
+      } else {
+        lines.push({ text: `Top CPU (${Math.round(stats.cpu)}%)`, bold: true });
+      }
+      break;
+    }
+
     default: {
       const _exhaustive: never = item.widget;
       return _exhaustive;

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   LADDER, MIN_SLOTS, axisGutter, axisTops, labelW, pickFit, procShare, shareText, textW, barFit, bootAt, chartDomain, coreGroups, fitValue, loadBand, loadPerCore, loadText, memParts, minMax, niceCeil, onLadder,
-  placePoints, statBox, statSize, uptimeText, valueEm, type StatNeeds,
+  placePoints, processesBox, statBox, statSize, uptimeText, valueEm, type StatNeeds,
 } from "../web/deck/src/stats-logic";
 import { cleanMemDetail, coreDeltas, parseSwapUsage, parseVmStatCached, startStats, type Stats } from "../src/stats";
 import { parseMeminfoDetail } from "../src/platform/linux-sys";
@@ -91,6 +91,28 @@ describe("stat tile layout", () => {
     expect(onLadder(33)).toBe(28);
     expect(onLadder(34)).toBe(34);
     expect(fitValue("100", "%", 40, 100, 64)).toBeLessThanOrEqual(24);
+  });
+
+  describe("processesBox", () => {
+    for (const [name, tw, th] of SIZES) {
+      test(`${name}: rows fit inside box and showTotal matches size`, () => {
+        for (const showLabel of [true, false]) {
+          const b = processesBox(tw, th, showLabel);
+          expect(b.rows).toBeGreaterThanOrEqual(1);
+          expect(b.rows).toBeLessThanOrEqual(12);
+          expect(b.labelH + b.headGap + b.rows * b.rowH).toBeLessThanOrEqual(b.h);
+          if (!showLabel || b.size === "mini" || b.w < 100) expect(b.showTotal).toBe(false);
+          else expect(b.showTotal).toBe(true);
+        }
+      });
+    }
+    test("narrow strip suppresses showTotal and 4x4 caps at 12 rows", () => {
+      const narrow = processesBox(120, 65, true);
+      expect(narrow.size).toBe("strip");
+      expect(narrow.w).toBeLessThan(100);
+      expect(narrow.showTotal).toBe(false);
+      expect(processesBox(298, 298, true).rows).toBe(12);
+    });
   });
 });
 

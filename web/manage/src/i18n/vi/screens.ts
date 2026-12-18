@@ -198,4 +198,6 @@ export const VI_SCREENS: Record<string, string> = {
   "Wi-Fi": "Wi-Fi",
   "Scan the QR code or open the link on a phone signed in to the same Tailscale network.": "Quét mã QR hoặc mở liên kết trên điện thoại đã đăng nhập cùng mạng Tailscale.",
   "Scan the QR code or open the link on a phone that can reach this address.": "Quét mã QR hoặc mở liên kết trên điện thoại có thể truy cập địa chỉ này.",
+  "Top CPU": "Tiến trình CPU",
+  "Top processes using CPU": "Các tiến trình dùng nhiều CPU nhất",
 };

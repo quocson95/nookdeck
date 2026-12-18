@@ -20,6 +20,8 @@ export const PT_PALETTE: Record<string, string> = {
   "Uptime": "Tempo ligado",
   "Network": "Rede",
   "System load": "Carga do sistema",
+  "Top CPU": "Processos CPU",
+  "Top processes using CPU": "Processos que mais usam a CPU",
   "Now playing": "Tocando agora",
   "Remaining quota": "Cota restante",
   "AI sessions": "Sessões de IA",
@@ -62,6 +64,7 @@ export const PT_PALETTE: Record<string, string> = {
   // Search tags (the English tag string is also searched)
   "clock time": "relógio hora",
   "cpu processor": "cpu processador",
+  "cpu processes top usage": "cpu processos uso topo",
   "ram memory": "ram memória",
   "now playing music": "tocando agora música",
   "quota usage limit ai": "cota uso limite ia",

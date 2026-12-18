@@ -157,6 +157,34 @@ export function statBox(tw: number, th: number, n: StatNeeds): StatBox {
   return out
 }
 
+export interface ProcBox {
+  size: StatSize
+  pad: number
+  w: number
+  h: number
+  labelPx: number
+  labelH: number
+  headGap: number
+  rows: number
+  rowH: number
+  showTotal: boolean
+}
+
+/** Box geometry for the top-CPU processes widget. */
+export function processesBox(tw: number, th: number, showLabel: boolean): ProcBox {
+  const size = statSize(tw, th)
+  const pad = size === 'mini' ? 8 : size === 'strip' ? 10 : size === 'block' ? 12 : 14
+  const w = Math.max(10, tw - 2 - pad * 2)
+  const h = Math.max(10, th - 2 - pad * 2)
+  const labelPx = size === 'mini' ? 10 : 11
+  const labelH = showLabel ? LABEL_H : 0
+  const headGap = labelH ? GAP : 0
+  const rest = Math.max(0, h - labelH - headGap)
+  const rows = Math.min(12, Math.floor(rest / ROW_H))
+  const showTotal = labelH > 0 && size !== 'mini' && w >= 100
+  return { size, pad, w, h, labelPx, labelH, headGap, rows, rowH: ROW_H, showTotal }
+}
+
 // ---------- text widths (estimates, so a part is dropped or shortened before it would end in "...") ----------
 
 /** Width of mixed text at `px`: ~0.56 em a character (digits, lower case, spaces). */

@@ -281,4 +281,5 @@ export const VI: { [en: string]: string } = {
   "1 min": "1 phút",
   "5 min": "5 phút",
   "15 min": "15 phút",
+  "Top CPU": "Tiến trình CPU",
 }

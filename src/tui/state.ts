@@ -1105,6 +1105,7 @@ function activateItem(
     case "sessions":
     case "weather":
     case "value":
+    case "processes":
       return { ui, commands: [] };
 
     default: {

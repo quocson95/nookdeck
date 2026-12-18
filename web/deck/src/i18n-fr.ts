@@ -289,4 +289,5 @@ export const FR: { [en: string]: string } = {
   "1 min": "1 min",
   "5 min": "5 min",
   "15 min": "15 min",
+  "Top CPU": "Processus CPU",
 }
