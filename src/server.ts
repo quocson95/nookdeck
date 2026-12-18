@@ -24,7 +24,7 @@ import { RuleEngine } from "./rules";
 import { WeatherService } from "./weather";
 import { NotificationStore, PushStore, WebhookKey, parsePushBody, webhookExamples, type NotifyLevel } from "./webhooks";
 import { abortableSleep, runMacro, type MacroCtx } from "./macro";
-import { hostAllowed, localRequestError, originAllowed, phoneNames } from "./guard";
+import { CSRF_HEADER, CSRF_VALUE, hostAllowed, localNames, localRequestError, originAllowed, phoneNames } from "./guard";
 import { LayoutHistory } from "./layout-history";
 import { Icons, IMG_ID_RE, BUNDLE_ID_RE, UPLOAD_MAX } from "./icons";
 import { QuotaHistory } from "./ai/history";
@@ -85,6 +85,7 @@ import { forbiddenPage, pickLanguage, wantsPage } from "./forbidden-page";
 import { layoutFrames, unusualClose } from "./ws-frames";
 import { DropLog, buildReport, windowsVersion } from "./report";
 import { VisitorLog } from "./visitors";
+import { randomBytes } from "node:crypto";
 import { homedir, hostname as osHostname, release as osRelease, userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -194,8 +195,12 @@ export interface StartOptions {
   pluginHostDeps?: Partial<HostsDeps>;
 }
 
+type WsClient = { kind: "paired"; deviceId: string } | { kind: "local"; sessionId: string } | null;
+
+const wsClientId = (c: WsClient): string | undefined => (c ? (c.kind === "paired" ? c.deviceId : c.sessionId) : undefined);
+
 interface WsData {
-  deviceId: string | null;
+  client: WsClient;
   /** this phone keeps the full-screen ON AIR sign on (onair-watch), so mic / camera are checked */
   onairWatch?: boolean;
   /** this phone's screen in CSS px, as the deck reports it (the manage page previews at it) */
@@ -525,7 +530,7 @@ export async function startServer(opts: StartOptions = {}) {
     for (const d of gone) {
       if (d.usbSerial) void androidUsb().release(d.usbSerial, d.usbUndo).catch(() => {});
       for (const ws of [...sockets]) {
-        if (ws.data.deviceId !== d.id) continue;
+        if (ws.data.client?.kind !== "paired" || ws.data.client.deviceId !== d.id) continue;
         send(ws, { type: "pair-revoked" });
         ws.close(4403, "revoked");
       }
@@ -771,11 +776,24 @@ export async function startServer(opts: StartOptions = {}) {
         if (org && org.replace(/^https?:\/\//i, "") !== req.headers.get("host")) return json({ error: "forbidden: Origin does not match Host" }, 403);
         // the token comes from ?token= or from the pd_token cookie set at pairing
         const token = url.searchParams.get("token") || cookieToken(req.headers.get("cookie"));
-        const device = await pairing.findDevice(token);
+        const device = token ? await pairing.findDevice(token) : undefined;
+        let client: WsClient = device ? { kind: "paired", deviceId: device.id } : null;
+        if (!token) {
+          const port = server.port as number;
+          const names = localNames();
+          if (
+            isLocalPeer(server, req)
+            && hostAllowed(req.headers.get("host"), port, names)
+            && originAllowed(req.headers.get("origin"), port, names)
+            && req.headers.get(CSRF_HEADER) === CSRF_VALUE
+          ) {
+            client = { kind: "local", sessionId: `local-${randomBytes(4).toString("hex")}` };
+          }
+        }
         visitors.seen(peer, "ws", device?.name);
         // a valid connect renews the cookie for another year
         const headers = device && token ? { "set-cookie": tokenCookie(token) } : undefined;
-        if (server.upgrade(req, { data: { deviceId: device?.id ?? null }, ...(headers ? { headers } : {}) })) return undefined;
+        if (server.upgrade(req, { data: { client }, ...(headers ? { headers } : {}) })) return undefined;
         return json({ error: "upgrade failed" }, 400);
       }
 
@@ -1008,10 +1026,14 @@ export async function startServer(opts: StartOptions = {}) {
         const denied = guardLocal(server, req);
         if (denied) return denied;
         const devices = await loadDevices();
-        const online = new Set([...sockets].map((s) => s.data.deviceId));
+        const online = new Set<string>();
         // the screen size each online phone reported last (a phone with two tabs open: the newest one)
         const viewports = new Map<string, { w: number; h: number }>();
-        for (const s of sockets) if (s.data.deviceId && s.data.viewport) viewports.set(s.data.deviceId, s.data.viewport);
+        for (const s of sockets) {
+          if (s.data.client?.kind !== "paired") continue;
+          online.add(s.data.client.deviceId);
+          if (s.data.viewport) viewports.set(s.data.client.deviceId, s.data.viewport);
+        }
         return json(devices.map(({ tokenHash, ...d }) => ({ ...d, online: online.has(d.id), ...(viewports.has(d.id) ? { viewport: viewports.get(d.id) } : {}) })));
       }
 
@@ -1030,7 +1052,7 @@ export async function startServer(opts: StartOptions = {}) {
         }
         let count = 0;
         for (const ws of sockets) {
-          if (target !== undefined && ws.data.deviceId !== target) continue;
+          if (target !== undefined && (ws.data.client?.kind !== "paired" || ws.data.client.deviceId !== target)) continue;
           send(ws, { type: "reload" });
           count++;
         }
@@ -1735,25 +1757,29 @@ export async function startServer(opts: StartOptions = {}) {
       // Safari's permessage-deflate bugs (WebKit 228296, 326651) to old iPhones
       perMessageDeflate: false,
       async open(ws) {
-        if (!ws.data.deviceId) {
+        const client = ws.data.client;
+        if (!client) {
           ws.close(4401, "invalid token");
           return;
         }
-        try {
-          await withDevicesLock(async () => {
-            const devices = await loadDevices();
-            const d = devices.find((x) => x.id === ws.data.deviceId);
-            if (d) {
-              const t = Date.now();
-              d.lastSeen = new Date(t).toISOString();
-              d.expiresAt = expiryFrom(t);
-              await saveDevices(devices);
-            }
-          });
-        } catch (e) { console.error("lastSeen", e); }
+        if (client.kind === "paired") {
+          try {
+            await withDevicesLock(async () => {
+              const devices = await loadDevices();
+              const d = devices.find((x) => x.id === client.deviceId);
+              if (d) {
+                const t = Date.now();
+                d.lastSeen = new Date(t).toISOString();
+                d.expiresAt = expiryFrom(t);
+                await saveDevices(devices);
+              }
+            });
+          } catch (e) { console.error("lastSeen", e); }
+        }
         sockets.add(ws);
-        send(ws, { type: "hello", deviceId: ws.data.deviceId, build: DECK_BUILD, pages: layout.pages.map((p) => ({ id: p.id, name: p.name })) });
+        send(ws, { type: "hello", deviceId: wsClientId(client), local: client.kind === "local", build: DECK_BUILD, pages: layout.pages.map((p) => ({ id: p.id, name: p.name })) });
         sendLayout(ws);
+        if (lastStats) send(ws, { type: "stats", stats: lastStats });
         send(ws, mediaMsg(tracker.current ?? null));
         send(ws, { type: "ai", ai: hub.snapshot() });
         for (const request of broker.list()) send(ws, { type: "permission", request });
@@ -1891,8 +1917,9 @@ export async function startServer(opts: StartOptions = {}) {
         sockets.delete(ws);
         syncOnAirNeed();
         if (unusualClose(code)) {
-          console.error(`websocket closed by device ${ws.data.deviceId ?? "?"}: ${code}${reason ? " " + reason : ""}`);
-          drops.add({ at: Date.now(), code, reason: String(reason ?? "").slice(0, 120), device: ws.data.deviceId ?? "?" });
+          const id = wsClientId(ws.data.client) ?? "?";
+          console.error(`websocket closed by device ${id}: ${code}${reason ? " " + reason : ""}`);
+          drops.add({ at: Date.now(), code, reason: String(reason ?? "").slice(0, 120), device: id });
         }
         if (sockets.size === 0 && mediaTimer) {
           stopMediaLoop();
