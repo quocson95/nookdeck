@@ -8,9 +8,10 @@ import {
   createUiState,
   parseResultMessage,
   reduceUiEvent,
+  resolveActivePage,
   syncUiWithDeck,
 } from "./state";
-import type { Hitbox, TuiCliOptions } from "./types";
+import type { DeckState, Hitbox, TuiCliOptions, TuiUiState } from "./types";
 
 const ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h";
 const LEAVE_SCREEN = "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l";
@@ -73,6 +74,11 @@ function promptPinMasked(hostKey: string, reason?: string): Promise<string | nul
   });
 }
 
+function pageNeedsProcesses(deck: DeckState, ui: TuiUiState, preferredPage?: string): boolean {
+  const page = resolveActivePage(deck.layout, ui.activePageId, preferredPage);
+  return Boolean(page?.items.some((it) => it.kind === "widget" && it.widget === "processes"));
+}
+
 function runSnapshot(options: TuiCliOptions, useColor: boolean): Promise<number> {
   return new Promise((resolve) => {
     let deck = createDeckState();
@@ -124,6 +130,9 @@ function runSnapshot(options: TuiCliOptions, useColor: boolean): Promise<number>
         if (!layoutSeen && deck.layout !== null) {
           layoutSeen = true;
           if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = undefined; }
+          if (pageNeedsProcesses(deck, ui, options.page)) {
+            conn.sendRaw({ type: "processes", reqId: "tui-proc", sort: "cpu", limit: 6 });
+          }
           settleTimer = setTimeout(() => {
             const snap = renderSnapshot(deck, ui, {
               cols: process.stdout.columns || 80,
@@ -247,7 +256,17 @@ function runInteractive(options: TuiCliOptions, useColor: boolean): Promise<numb
     };
 
     const onSignal = () => shutdown(0);
-    const tickTimer = setInterval(renderNow, 1000);
+    let tickCount = 0;
+    const maybePollProcesses = () => {
+      if (deck.status === "online" && pageNeedsProcesses(deck, ui, options.page)) {
+        conn.sendRaw({ type: "processes", reqId: "tui-proc", sort: "cpu", limit: 6 });
+      }
+    };
+    const tickTimer = setInterval(() => {
+      tickCount++;
+      if (tickCount % 3 === 0) maybePollProcesses();
+      renderNow();
+    }, 1000);
 
     const shutdown = (code: number, errorMsg?: string) => {
       if (exited) return;
@@ -293,8 +312,10 @@ function runInteractive(options: TuiCliOptions, useColor: boolean): Promise<numb
       },
       onMessage: (msg) => {
         const now = Date.now();
+        const hadLayout = deck.layout !== null;
         deck = applyWsMessage(deck, msg, now);
         ui = syncUiWithDeck(ui, deck, { readOnly: options.readOnly, preferredPage: options.page });
+        if (!hadLayout && deck.layout !== null) maybePollProcesses();
         const result = parseResultMessage(msg);
         if (result) {
           ui = {

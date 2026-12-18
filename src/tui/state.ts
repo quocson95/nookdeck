@@ -13,6 +13,7 @@ import type {
   Page,
   PermissionRequest,
   PhoneEntity,
+  ProcessInfo,
   ProviderQuota,
   PushedValue,
   QuestionRequest,
@@ -80,6 +81,7 @@ export function createDeckState(): DeckState {
     pushed: {},
     plugins: {},
     notes: [],
+    processes: [],
     goto: null,
     modeOverride: null,
     sounds: [],
@@ -720,6 +722,21 @@ export function applyWsMessage(state: DeckState, msg: unknown, now: number = Dat
       return onair ? { ...state, onair } : state;
     }
 
+    case "processes": {
+      if (!Array.isArray(msg.processes)) return state;
+      const processes: ProcessInfo[] = [];
+      for (const row of msg.processes.slice(0, 20)) {
+        if (!isObj(row) || typeof row.name !== "string" || !isFiniteNum(row.cpu)) continue;
+        processes.push({
+          pid: isFiniteNum(row.pid) ? row.pid : 0,
+          name: row.name,
+          cpu: row.cpu,
+          mem: isFiniteNum(row.mem) ? row.mem : 0,
+        });
+      }
+      return { ...state, processes };
+    }
+
     case "pair-revoked": {
       return {
         ...state,
@@ -779,7 +796,7 @@ export function resolveActivePage(
 
 export function isGridMode(page: Page | null, cols: number): boolean {
   if (!page) return false;
-  return cols >= page.columns * 12;
+  return cols >= page.columns * 9;
 }
 
 export function itemBounds(item: Item, page: Page): { x: number; y: number; w: number; h: number } {

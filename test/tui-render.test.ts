@@ -133,10 +133,10 @@ describe("renderTui & renderSnapshot", () => {
     const out = renderTui(deck, ui, { cols: 100, rows: 32, color: false, readOnly: false, now });
     expect(out.mode).toBe("grid");
     expect(out.frame).not.toContain("\x1b");
-    expect(out.frame).toContain("┌");
-    expect(out.frame).toContain("┐");
-    expect(out.frame).toContain("└");
-    expect(out.frame).toContain("┘");
+    expect(out.frame).toContain("╭");
+    expect(out.frame).toContain("╮");
+    expect(out.frame).toContain("╰");
+    expect(out.frame).toContain("╯");
     expect(out.frame).toContain("█");
     expect(out.frame).toContain("░");
     expect(out.frame).toMatch(/[▁▂▃▄▅▆▇█]/);
@@ -173,12 +173,12 @@ describe("renderTui & renderSnapshot", () => {
     expect(snap).toContain("[OK] Healthy");
   });
 
-  test("falls back to list mode when cols < page.columns * 12", () => {
+  test("falls back to list mode when cols < page.columns * 9", () => {
     const now = 1_766_000_000_000;
     const deck = buildRichDeck(now);
     const ui = syncUiWithDeck(createUiState(), deck, { readOnly: false });
 
-    const out = renderTui(deck, ui, { cols: 40, rows: 20, color: false, readOnly: true, now });
+    const out = renderTui(deck, ui, { cols: 34, rows: 20, color: false, readOnly: true, now });
     expect(out.mode).toBe("list");
     expect(out.frame).toContain("RO");
     expect(out.frame).toContain("> ");
@@ -264,5 +264,43 @@ describe("renderTui & renderSnapshot", () => {
     expect(helpOut.frame).toContain("Help & Keybindings");
     const notesOut = renderTui(deck, { ...qUi, modal: { kind: "notifications" } }, { cols: 80, rows: 24, color: false, readOnly: false, now });
     expect(notesOut.frame).toContain("Notifications (1)");
+  });
+
+  test("renders live processes widget rows and big clock on tall cards", () => {
+    const now = 1_766_000_000_000;
+    let deck = createDeckState();
+    deck = applyWsMessage(deck, {
+      type: "layout",
+      layout: {
+        version: 1,
+        pages: [
+          {
+            id: "p1",
+            name: "Main",
+            columns: 4,
+            rows: 2,
+            items: [
+              { id: "c1", kind: "widget", widget: "clock", x: 0, y: 0, w: 2, h: 2, clock: { timeZone: "UTC", label: "UTC" } },
+              { id: "pr", kind: "widget", widget: "processes", x: 2, y: 0, w: 2, h: 2 },
+            ],
+          },
+        ],
+      },
+    });
+    deck = applyWsMessage(deck, {
+      type: "processes",
+      processes: [
+        { pid: 101, name: "bun", cpu: 42.3, mem: 1024 },
+        { pid: 102, name: "node", cpu: 8.4, mem: 512 },
+      ],
+    });
+    const ui = syncUiWithDeck(createUiState(), deck, { readOnly: false });
+    const out = renderTui(deck, ui, { cols: 80, rows: 24, color: false, readOnly: false, now });
+    expect(out.mode).toBe("grid");
+    expect(out.frame).toContain("▀");
+    expect(out.frame).toContain("bun");
+    expect(out.frame).toContain("42%");
+    expect(out.frame).toContain("node");
+    expect(out.frame).toContain("8.4%");
   });
 });

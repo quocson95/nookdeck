@@ -4,12 +4,13 @@ import type { PhoneEntity } from "../hass/entities";
 import type { Media } from "../media";
 import type { PermissionRequest } from "../permissions";
 import type { CardData } from "../plugins/card";
+import type { ProcessInfo } from "../processes";
 import type { QuestionRequest } from "../questions";
 import type { Stats } from "../stats";
 import type { WeatherData } from "../weather";
 import type { OnAirMsg } from "../../web/shared/onair";
 
-export type { Action, AiSnapshot, Item, Layout, Media, OnAirMsg, Page, PermissionRequest, PhoneEntity, ProviderQuota, QuestionRequest, Stats, WeatherData, WidgetKind };
+export type { Action, AiSnapshot, Item, Layout, Media, OnAirMsg, Page, PermissionRequest, PhoneEntity, ProcessInfo, ProviderQuota, QuestionRequest, Stats, WeatherData, WidgetKind };
 
 export type TuiTarget =
   | { kind: "local"; baseUrl: string; wsUrl: string; hostKey: string }
@@ -94,6 +95,7 @@ export interface DeckState {
   pushed: Record<string, PushedValue>;
   plugins: Record<string, TuiPluginSlot>;
   notes: DeckNotice[];
+  processes: ProcessInfo[];
   goto: GotoReq | null;
   modeOverride: "dark" | "light" | null;
   sounds: string[];

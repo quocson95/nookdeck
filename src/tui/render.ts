@@ -24,46 +24,72 @@ import type {
 } from "./types";
 
 type Tone = "default" | "muted" | "accent" | "ok" | "warn" | "bad" | "cursor";
+type Rgb = readonly [number, number, number];
 
 interface Cell {
   ch: string;
   tone: Tone;
   bold: boolean;
   rev: boolean;
+  fg?: Rgb;
+  bg?: Rgb;
 }
 
 interface TextLine {
   text: string;
   tone?: Tone;
   bold?: boolean;
+  fg?: Rgb;
+  center?: boolean;
 }
 
 const BAR_FULL = "█";
 const BAR_EMPTY = "░";
 const SPARK_BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
 
-const UP = 1;
-const RIGHT = 2;
-const DOWN = 4;
-const LEFT = 8;
+const BG_CANVAS: Rgb = [13, 17, 23];
+const BG_BAR: Rgb = [22, 27, 34];
+const BG_CARD: Rgb = [20, 26, 35];
+const BG_CARD_FOCUSED: Rgb = [31, 41, 55];
+const BG_MODAL: Rgb = [24, 30, 41];
 
-const BOX_CHARS: Record<number, string> = {
-  [UP | DOWN]: "│",
-  [LEFT | RIGHT]: "─",
-  [DOWN | RIGHT]: "┌",
-  [DOWN | LEFT]: "┐",
-  [UP | RIGHT]: "└",
-  [UP | LEFT]: "┘",
-  [DOWN | LEFT | RIGHT]: "┬",
-  [UP | LEFT | RIGHT]: "┴",
-  [UP | DOWN | RIGHT]: "├",
-  [UP | DOWN | LEFT]: "┤",
-  [UP | DOWN | LEFT | RIGHT]: "┼",
-  [UP]: "│",
-  [DOWN]: "│",
-  [LEFT]: "─",
-  [RIGHT]: "─",
+const TONE_RGB: Record<Tone, Rgb> = {
+  default: [230, 237, 243],
+  muted: [125, 133, 144],
+  accent: [88, 166, 255],
+  ok: [63, 185, 80],
+  warn: [210, 153, 34],
+  bad: [248, 81, 73],
+  cursor: [121, 192, 255],
 };
+
+function parseHexColor(hex: string | undefined): Rgb | undefined {
+  if (!hex) return undefined;
+  const s = hex.trim().replace(/^#/, "");
+  if (/^[0-9a-fA-F]{3}$/.test(s)) {
+    return [
+      parseInt(s[0]! + s[0]!, 16),
+      parseInt(s[1]! + s[1]!, 16),
+      parseInt(s[2]! + s[2]!, 16),
+    ];
+  }
+  if (/^[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(s)) {
+    return [
+      parseInt(s.slice(0, 2), 16),
+      parseInt(s.slice(2, 4), 16),
+      parseInt(s.slice(4, 6), 16),
+    ];
+  }
+  return undefined;
+}
+
+function mixRgb(a: Rgb, b: Rgb, t: number): Rgb {
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * t),
+    Math.round(a[1] + (b[1] - a[1]) * t),
+    Math.round(a[2] + (b[2] - a[2]) * t),
+  ];
+}
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
@@ -137,34 +163,12 @@ function sgrFor(cell: Cell): string {
   const codes: string[] = [];
   if (cell.bold) codes.push("1");
   if (cell.rev) codes.push("7");
-  switch (cell.tone) {
-    case "muted":
-      codes.push("90");
-      break;
-    case "accent":
-      codes.push("36");
-      break;
-    case "ok":
-      codes.push("32");
-      break;
-    case "warn":
-      codes.push("33");
-      break;
-    case "bad":
-      codes.push("31");
-      break;
-    case "cursor":
-      codes.push("96");
-      if (!cell.bold) codes.push("1");
-      break;
-    case "default":
-      break;
-    default: {
-      const _exhaustive: never = cell.tone;
-      return _exhaustive;
-    }
+  const fg = cell.fg ?? TONE_RGB[cell.tone];
+  codes.push(`38;2;${fg[0]};${fg[1]};${fg[2]}`);
+  if (cell.bg) {
+    codes.push(`48;2;${cell.bg[0]};${cell.bg[1]};${cell.bg[2]}`);
   }
-  return codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
+  return `\x1b[${codes.join(";")}m`;
 }
 
 class Canvas {
@@ -176,13 +180,14 @@ class Canvas {
     this.cols = Math.max(1, cols);
     this.rows = Math.max(1, rows);
     this.grid = Array.from({ length: this.rows }, (): Cell[] =>
-      Array.from({ length: this.cols }, (): Cell => ({ ch: " ", tone: "default", bold: false, rev: false })),
+      Array.from({ length: this.cols }, (): Cell => ({ ch: " ", tone: "default", bold: false, rev: false, bg: BG_CANVAS })),
     );
   }
 
-  setCell(x: number, y: number, ch: string, tone: Tone = "default", bold = false, rev = false): void {
+  setCell(x: number, y: number, ch: string, tone: Tone = "default", bold = false, rev = false, fg?: Rgb, bg?: Rgb): void {
     if (x < 0 || x >= this.cols || y < 0 || y >= this.rows) return;
-    this.grid[y]![x] = { ch, tone, bold, rev };
+    const prevBg = this.grid[y]![x]!.bg;
+    this.grid[y]![x] = { ch, tone, bold, rev, ...(fg ? { fg } : {}), bg: bg ?? prevBg };
   }
 
   write(
@@ -190,7 +195,7 @@ class Canvas {
     y: number,
     text: string,
     maxW = this.cols - x,
-    opts: { tone?: Tone; bold?: boolean; rev?: boolean } = {},
+    opts: { tone?: Tone; bold?: boolean; rev?: boolean; fg?: Rgb; bg?: Rgb } = {},
   ): number {
     if (y < 0 || y >= this.rows || maxW <= 0 || x >= this.cols) return 0;
     const clipped = truncateDisplay(text, Math.min(maxW, this.cols - x));
@@ -203,9 +208,10 @@ class Canvas {
       if (cw === 0) continue;
       if (cx + cw > this.cols) break;
       if (cx >= 0) {
-        this.grid[y]![cx] = { ch, tone, bold, rev };
+        const bg = opts.bg ?? this.grid[y]![cx]!.bg;
+        this.grid[y]![cx] = { ch, tone, bold, rev, ...(opts.fg ? { fg: opts.fg } : {}), bg };
         if (cw === 2 && cx + 1 < this.cols) {
-          this.grid[y]![cx + 1] = { ch: "", tone, bold, rev };
+          this.grid[y]![cx + 1] = { ch: "", tone, bold, rev, ...(opts.fg ? { fg: opts.fg } : {}), bg };
         }
       }
       cx += cw;
@@ -213,31 +219,50 @@ class Canvas {
     return cx - x;
   }
 
-  fillRect(x: number, y: number, w: number, h: number, ch = " ", tone: Tone = "default"): void {
+  fillRect(x: number, y: number, w: number, h: number, ch = " ", tone: Tone = "default", bg?: Rgb): void {
     const xEnd = Math.min(this.cols, x + w);
     const yEnd = Math.min(this.rows, y + h);
     for (let ry = Math.max(0, y); ry < yEnd; ry++) {
       for (let rx = Math.max(0, x); rx < xEnd; rx++) {
-        this.grid[ry]![rx] = { ch, tone, bold: false, rev: false };
+        this.grid[ry]![rx] = { ch, tone, bold: false, rev: false, bg: bg ?? BG_CANVAS };
       }
     }
   }
 
-  drawBox(x: number, y: number, w: number, h: number, tone: Tone = "accent", bold = false): void {
+  drawBox(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    tone: Tone = "accent",
+    bold = false,
+    opts: { fg?: Rgb; bg?: Rgb; title?: string; titleFg?: Rgb; titleBold?: boolean } = {},
+  ): void {
     if (w < 2 || h < 2) return;
     const x2 = x + w - 1;
     const y2 = y + h - 1;
-    this.setCell(x, y, "┌", tone, bold);
-    this.setCell(x2, y, "┐", tone, bold);
-    this.setCell(x, y2, "└", tone, bold);
-    this.setCell(x2, y2, "┘", tone, bold);
+    const fg = opts.fg;
+    const bg = opts.bg;
+    this.setCell(x, y, "╭", tone, bold, false, fg, bg);
+    this.setCell(x2, y, "╮", tone, bold, false, fg, bg);
+    this.setCell(x, y2, "╰", tone, bold, false, fg, bg);
+    this.setCell(x2, y2, "╯", tone, bold, false, fg, bg);
     for (let rx = x + 1; rx < x2; rx++) {
-      this.setCell(rx, y, "─", tone, bold);
-      this.setCell(rx, y2, "─", tone, bold);
+      this.setCell(rx, y, "─", tone, bold, false, fg, bg);
+      this.setCell(rx, y2, "─", tone, bold, false, fg, bg);
     }
     for (let ry = y + 1; ry < y2; ry++) {
-      this.setCell(x, ry, "│", tone, bold);
-      this.setCell(x2, ry, "│", tone, bold);
+      this.setCell(x, ry, "│", tone, bold, false, fg, bg);
+      this.setCell(x2, ry, "│", tone, bold, false, fg, bg);
+    }
+    if (opts.title && w >= 6) {
+      const label = ` ${truncateDisplay(opts.title, Math.max(1, w - 5))} `;
+      this.write(x + 2, y, label, w - 4, {
+        tone,
+        bold: opts.titleBold ?? bold,
+        fg: opts.titleFg ?? fg,
+        bg,
+      });
     }
   }
 
@@ -574,11 +599,46 @@ function renderWeatherLines(wx: WeatherData, width: number, lines: TextLine[]): 
   }
 }
 
+const BIG_DIGITS: Record<string, readonly [string, string, string]> = {
+  "0": ["█▀█", "█ █", "▀▀▀"],
+  "1": ["▄█ ", " █ ", "▀▀▀"],
+  "2": ["▀▀█", "▄▀▀", "▀▀▀"],
+  "3": ["▀▀█", " ▀█", "▀▀▀"],
+  "4": ["█ █", "▀▀█", "  ▀"],
+  "5": ["█▀▀", "▀▀█", "▀▀▀"],
+  "6": ["█▀▀", "█▀█", "▀▀▀"],
+  "7": ["▀▀█", "  █", "  ▀"],
+  "8": ["█▀█", "█▀█", "▀▀▀"],
+  "9": ["█▀█", "▀▀█", "▀▀▀"],
+  ":": [" ", "▄", "▀"],
+};
+
+function bigClockLines(timeText: string): [string, string, string] | null {
+  const rows: [string[], string[], string[]] = [[], [], []];
+  for (const ch of timeText) {
+    const g = BIG_DIGITS[ch];
+    if (!g) return null;
+    rows[0].push(g[0]);
+    rows[1].push(g[1]);
+    rows[2].push(g[2]);
+  }
+  return [rows[0].join(" "), rows[1].join(" "), rows[2].join(" ")];
+}
+
+function twoColLine(left: string, right: string, width: number): string {
+  const rw = displayWidth(right);
+  const availLeft = Math.max(1, width - rw - 1);
+  const l = truncateDisplay(left, availLeft);
+  const gap = Math.max(1, width - displayWidth(l) - rw);
+  return `${l}${" ".repeat(gap)}${right}`;
+}
+
 function renderQuotaLines(
   ai: AiSnapshot | null,
   providerId: string | undefined,
   quotaOpts: QuotaOptions | undefined,
   width: number,
+  innerH: number,
   now: number,
   lines: TextLine[],
 ): { label: string; tone: Tone } {
@@ -618,21 +678,33 @@ function renderQuotaLines(
     return { label, tone: "default" };
   }
 
+  const threeLine = innerH >= selected.length * 3 && width >= 12;
+  const twoLine = !threeLine && innerH >= selected.length * 2 && width >= 12;
   let highest = 0;
   for (const w of selected) {
     const pct = w.usedPercent;
     if (pct !== null && pct > highest) highest = pct;
     const pctText = pct !== null ? `${Math.round(pct)}%` : "--";
     const tone: Tone = pct === null ? "muted" : pct >= 90 ? "bad" : pct >= 75 ? "warn" : "ok";
-    const barW = Math.max(4, width - Math.min(12, w.label.length + pctText.length + 3));
     const resetText =
       quotaOpts?.showReset !== false && w.resetsAt
-        ? ` ↻${fmtCountdown(w.resetsAt, now)}`
+        ? `↻${fmtCountdown(w.resetsAt, now)}`
         : "";
-    lines.push({
-      text: `${truncateDisplay(w.label, 8)} ${pctText} ${renderBar((pct ?? 0) / 100, Math.min(10, barW))}${resetText}`,
-      tone,
-    });
+    if (threeLine) {
+      lines.push({ text: w.label, tone: "default", bold: true });
+      lines.push({ text: resetText ? twoColLine(pctText, resetText, width) : pctText, tone });
+      lines.push({ text: renderBar((pct ?? 0) / 100, width), tone });
+    } else if (twoLine) {
+      const right = resetText ? `${pctText} ${resetText}` : pctText;
+      lines.push({ text: twoColLine(w.label, right, width), tone: "default", bold: true });
+      lines.push({ text: renderBar((pct ?? 0) / 100, width), tone });
+    } else {
+      const barW = Math.max(3, width - Math.min(12, w.label.length + pctText.length + 3));
+      lines.push({
+        text: `${truncateDisplay(w.label, 8)} ${pctText} ${renderBar((pct ?? 0) / 100, Math.min(10, barW))}${resetText ? ` ${resetText}` : ""}`,
+        tone,
+      });
+    }
   }
 
   const borderTone: Tone = highest >= 90 ? "bad" : highest >= 75 ? "warn" : "default";
@@ -642,6 +714,7 @@ function renderQuotaLines(
 function renderPluginSlotLines(
   slot: TuiPluginSlot | undefined,
   width: number,
+  innerH: number,
   now: number,
   lines: TextLine[],
 ): { badge?: string; tone: Tone } {
@@ -662,7 +735,7 @@ function renderPluginSlotLines(
     }
     if (slot.custom === "quota" && "windows" in slot.data) {
       const pq = slot.data as AiSnapshot["providers"][number];
-      const res = renderQuotaLines({ providers: [pq], sessions: [] }, undefined, undefined, width, now, lines);
+      const res = renderQuotaLines({ providers: [pq], sessions: [] }, undefined, undefined, width, innerH, now, lines);
       return { tone: res.tone };
     }
     lines.push({ text: `[${slot.custom}]`, tone: "muted" });
@@ -769,6 +842,7 @@ function buildTileRender(
   item: Item,
   deck: DeckState,
   innerW: number,
+  innerH: number,
   now: number,
   focused: boolean,
 ): TileRender {
@@ -784,43 +858,43 @@ function buildTileRender(
       if (live) {
         if (live.state === "live") {
           const timer = live.since !== undefined ? ` ${elapsed(now - live.since)}` : "";
-          lines.push({ text: `● LIVE${timer}`, tone: "bad", bold: true });
+          lines.push({ text: `● LIVE${timer}`, tone: "bad", bold: true, center: true });
           if (!focused) borderTone = "bad";
         } else if (live.state === "muted") {
-          lines.push({ text: "● MUTED", tone: "bad", bold: true });
+          lines.push({ text: "● MUTED", tone: "bad", bold: true, center: true });
           if (!focused) borderTone = "bad";
         } else if (live.state === "on") {
-          lines.push({ text: "● ON", tone: "ok", bold: true });
+          lines.push({ text: "● ON", tone: "ok", bold: true, center: true });
           if (!focused) borderTone = "ok";
         } else {
-          lines.push({ text: live.sub ?? "Off", tone: "muted" });
+          lines.push({ text: live.sub ?? "Off", tone: "muted", center: true });
         }
       } else if (action.type === "sound") {
         const key = action.sound.replace(/^snd:/, "");
         const playing = deck.sounds.includes(key);
         if (action.on === "phone") {
-          lines.push({ text: "[phone audio]", tone: playing ? "accent" : "muted" });
+          lines.push({ text: "[phone audio]", tone: playing ? "accent" : "muted", center: true });
         } else {
-          lines.push({ text: playing ? "♪ Playing" : "Sound", tone: playing ? "ok" : "muted" });
+          lines.push({ text: playing ? "♪ Playing" : "♪ Sound", tone: playing ? "ok" : "muted", center: true });
         }
         if (playing && !focused) borderTone = "ok";
       } else if (action.type === "page") {
         const target = resolveActivePage(deck.layout, null, action.page);
-        lines.push({ text: `-> ${target?.name ?? action.page}`, tone: "accent" });
+        lines.push({ text: `→ ${target?.name ?? action.page}`, tone: "accent", bold: true, center: true });
       } else if (action.type === "hotkey") {
-        lines.push({ text: action.keys, tone: "muted" });
+        lines.push({ text: action.keys, tone: "accent", center: true });
       } else if (action.type === "open") {
-        lines.push({ text: action.target, tone: "muted" });
+        lines.push({ text: action.target, tone: "muted", center: true });
       } else if (action.type === "media") {
-        lines.push({ text: `media:${action.command}`, tone: "muted" });
+        lines.push({ text: `media:${action.command}`, tone: "muted", center: true });
       } else if (action.type === "volume") {
-        lines.push({ text: `vol:${action.command}`, tone: "muted" });
+        lines.push({ text: `vol:${action.command}`, tone: "muted", center: true });
       } else if (action.type === "hass") {
-        lines.push({ text: action.entityId ?? action.service, tone: "muted" });
+        lines.push({ text: action.entityId ?? action.service, tone: "muted", center: true });
       } else if (action.type === "macro") {
-        lines.push({ text: `macro (${action.steps.length})`, tone: "muted" });
+        lines.push({ text: `macro (${action.steps.length})`, tone: "muted", center: true });
       } else {
-        lines.push({ text: action.type, tone: "muted" });
+        lines.push({ text: action.type, tone: "muted", center: true });
       }
     }
     return {
@@ -831,8 +905,8 @@ function buildTileRender(
     };
   }
 
-  const barW = Math.max(4, Math.min(14, innerW - 2));
-  const sparkW = Math.max(4, Math.min(20, innerW - 2));
+  const barW = Math.max(4, innerW);
+  const sparkW = Math.max(4, innerW);
   const stats = deck.stats;
 
   switch (item.widget) {
@@ -841,8 +915,27 @@ function buildTileRender(
       const primaryTz = cfg?.timeZone ?? cfg?.zones?.[0];
       const parts = formatClockParts(now, primaryTz, Boolean(cfg?.hour12), cfg?.seconds !== false);
       title = cfg?.label ?? (cfg?.style === "world" ? "WORLD" : "CLOCK");
-      lines.push({ text: parts.time, bold: true });
-      if (cfg?.showDate !== false) lines.push({ text: parts.date, tone: "muted" });
+      const rawTime = parts.time.replace(/\s*(AM|PM)$/i, "");
+      const ampm = /\b(AM|PM)$/i.exec(parts.time)?.[1] ?? "";
+      const bigFull = innerW >= 31 && innerH >= 5 ? bigClockLines(rawTime) : null;
+      const bigShort = !bigFull && innerW >= 19 && innerH >= 5 ? bigClockLines(rawTime.slice(0, 5)) : null;
+      if (bigFull) {
+        lines.push({ text: bigFull[0], tone: "default", bold: true, center: true });
+        lines.push({ text: bigFull[1], tone: "default", bold: true, center: true });
+        lines.push({ text: bigFull[2], tone: "accent", bold: true, center: true });
+        if (cfg?.showDate !== false) {
+          lines.push({ text: `${parts.date}${ampm ? ` · ${ampm}` : ""}`, tone: "muted", center: true });
+        }
+      } else if (bigShort) {
+        lines.push({ text: bigShort[0], tone: "default", bold: true, center: true });
+        lines.push({ text: bigShort[1], tone: "default", bold: true, center: true });
+        lines.push({ text: bigShort[2], tone: "accent", bold: true, center: true });
+        const sub = [rawTime.slice(5) ? `${parts.time}` : "", cfg?.showDate !== false ? parts.date : ""].filter(Boolean).join(" · ");
+        if (sub) lines.push({ text: sub, tone: "muted", center: true });
+      } else {
+        lines.push({ text: parts.time, bold: true });
+        if (cfg?.showDate !== false) lines.push({ text: parts.date, tone: "muted" });
+      }
       if (cfg?.style === "world" && cfg.zones && cfg.zones.length > 0) {
         for (const z of cfg.zones.slice(0, 2)) {
           const zp = formatClockParts(now, z, Boolean(cfg.hour12), false);
@@ -853,7 +946,7 @@ function buildTileRender(
         const slot = deck.plugins[item.id];
         if (slot && "custom" in slot && slot.custom === "weather" && "now" in slot.data) {
           const wx = slot.data as WeatherData;
-          lines.push({ text: `${wx.now.temp}°${wx.tempUnit.toUpperCase()} ${wx.now.condition}`, tone: "accent" });
+          lines.push({ text: `${wx.now.temp}°${wx.tempUnit.toUpperCase()} ${wx.now.condition}`, tone: "accent", center: Boolean(bigFull || bigShort) });
         }
       }
       break;
@@ -877,7 +970,7 @@ function buildTileRender(
     }
 
     case "gpu": {
-      title = stats?.gpu?.name ? truncateDisplay(`GPU ${stats.gpu.name}`, innerW) : "GPU";
+      title = stats?.gpu?.name ? truncateDisplay(`GPU ${stats.gpu.name}`, innerW + 2) : "GPU";
       if (!stats?.gpu) {
         lines.push({ text: stats ? "No GPU" : "--", tone: "muted" });
       } else {
@@ -904,7 +997,7 @@ function buildTileRender(
         const ratio = stats.memTotal > 0 ? stats.memUsed / stats.memTotal : 0;
         const pct = Math.round(ratio * 100);
         const tone: Tone = pct >= 90 ? "bad" : pct >= 80 ? "warn" : "accent";
-        lines.push({ text: `${pct}% ${fmtBytes(stats.memUsed)}/${fmtBytes(stats.memTotal)}`, tone, bold: true });
+        lines.push({ text: twoColLine(`${pct}%`, `${fmtBytes(stats.memUsed)}/${fmtBytes(stats.memTotal)}`, innerW), tone, bold: true });
         lines.push({ text: renderBar(ratio, barW), tone });
         if (deck.statsHistory.memPct.length > 0) {
           lines.push({ text: renderSparkline(deck.statsHistory.memPct, sparkW, [0, 100]), tone: "accent" });
@@ -949,12 +1042,18 @@ function buildTileRender(
       if (!stats) {
         lines.push({ text: "--", tone: "muted" });
       } else {
-        lines.push({ text: `↓${fmtRate(stats.net.rx)} ↑${fmtRate(stats.net.tx)}`, bold: true });
         const rxHist = deck.statsHistory.rx;
         const txHist = deck.statsHistory.tx;
+        const combined = `↓${fmtRate(stats.net.rx)} ↑${fmtRate(stats.net.tx)}`;
+        if (displayWidth(combined) <= innerW) {
+          lines.push({ text: combined, bold: true });
+        } else {
+          lines.push({ text: `↓${fmtRate(stats.net.rx)}`, bold: true, tone: "accent" });
+          lines.push({ text: `↑${fmtRate(stats.net.tx)}`, bold: true, tone: "ok" });
+        }
         const peak = Math.max(1, ...rxHist, ...txHist);
         lines.push({
-          text: `${renderBar(stats.net.rx / peak, Math.min(8, barW))} ${renderSparkline(rxHist, Math.min(8, sparkW))}`,
+          text: `${renderBar(stats.net.rx / peak, Math.max(3, Math.min(8, Math.floor(innerW / 2))))} ${renderSparkline(rxHist, Math.max(4, innerW - 9))}`,
           tone: "accent",
         });
         if (txHist.length > 0) {
@@ -971,15 +1070,17 @@ function buildTileRender(
       const m = deck.media ?? deck.lastMedia;
       title = m ? `MEDIA · ${m.app}` : "NOW PLAYING";
       if (!m) {
-        lines.push({ text: "Nothing playing", tone: "muted" });
+        lines.push({ text: "Nothing playing", tone: "muted", center: true });
       } else {
         const icon = m.playing ? "▶" : "❚❚";
         const tag = deck.media ? "" : " [Last]";
         lines.push({ text: `${icon} ${m.title || "Untitled"}${tag}`, bold: true, tone: m.playing ? "ok" : "muted" });
         if (m.artist) lines.push({ text: m.artist, tone: "muted" });
         const ratio = m.duration > 0 ? m.position / m.duration : 0;
+        const durText = `${fmtDuration(m.position)}/${fmtDuration(m.duration)}`;
+        const mediaBarW = Math.max(4, innerW - durText.length - 1);
         lines.push({
-          text: `${fmtDuration(m.position)}/${fmtDuration(m.duration)} ${renderBar(ratio, Math.max(4, barW - 8))}`,
+          text: `${durText} ${renderBar(ratio, mediaBarW)}`,
           tone: "accent",
         });
         if (!focused && m.playing) borderTone = "ok";
@@ -988,7 +1089,7 @@ function buildTileRender(
     }
 
     case "quota": {
-      const res = renderQuotaLines(deck.ai, item.provider, item.quota, innerW, now, lines);
+      const res = renderQuotaLines(deck.ai, item.provider, item.quota, innerW, innerH, now, lines);
       title = res.label;
       if (!focused && res.tone !== "default") borderTone = res.tone;
       break;
@@ -1007,7 +1108,7 @@ function buildTileRender(
         for (const s of sorted) {
           const mark = s.state === "waiting" ? "!" : s.state === "working" ? "*" : "·";
           const tone: Tone = s.state === "waiting" ? "warn" : s.state === "working" ? "ok" : "muted";
-          lines.push({ text: `${mark} ${s.tool}:${s.project} ${s.title ?? s.model ?? s.state}`, tone });
+          lines.push({ text: twoColLine(`${mark} ${s.project}`, s.tool, innerW), tone });
         }
         if (!focused && sorted.some((s) => s.state === "waiting")) borderTone = "warn";
       }
@@ -1019,13 +1120,13 @@ function buildTileRender(
       const ent = eid ? deck.hass?.entities[eid] : undefined;
       title = item.entity?.name ?? ent?.name ?? (eid || "ENTITY");
       if (eid.startsWith("camera.")) {
-        lines.push({ text: "[camera image]", tone: "muted" });
-        if (ent) lines.push({ text: ent.state, tone: isEntityActive(ent) ? "ok" : "muted" });
+        lines.push({ text: "[camera image]", tone: "muted", center: true });
+        if (ent) lines.push({ text: ent.state, tone: isEntityActive(ent) ? "ok" : "muted", center: true });
       } else if (!ent) {
-        lines.push({ text: deck.hass?.connected === false ? "HA offline" : "--", tone: "muted" });
+        lines.push({ text: deck.hass?.connected === false ? "HA offline" : "--", tone: "muted", center: true });
       } else {
         const active = isEntityActive(ent);
-        lines.push({ text: formatEntityValue(ent), tone: active ? "ok" : "muted", bold: active });
+        lines.push({ text: formatEntityValue(ent), tone: active ? "ok" : "muted", bold: active, center: true });
         if (!focused && active) borderTone = "ok";
       }
       break;
@@ -1047,7 +1148,7 @@ function buildTileRender(
       title = item.push?.label ?? (key || "VALUE");
       const pv = key ? deck.pushed[key] : undefined;
       if (!pv) {
-        lines.push({ text: "--", tone: "muted" });
+        lines.push({ text: "--", tone: "muted", center: true });
       } else {
         const stale = typeof pv.ttl === "number" && pv.ttl > 0 && now - pv.at > pv.ttl * 1000;
         const unit = item.push?.unit ?? pv.unit ?? "";
@@ -1077,7 +1178,7 @@ function buildTileRender(
     case "plugin": {
       title = item.plugin?.widget ?? "PLUGIN";
       const slot = deck.plugins[item.id];
-      const res = renderPluginSlotLines(slot, innerW, now, lines);
+      const res = renderPluginSlotLines(slot, innerW, innerH, now, lines);
       if (res.badge) title = `${title} (${res.badge})`;
       if (!focused && res.tone !== "default") borderTone = res.tone;
       break;
@@ -1088,20 +1189,26 @@ function buildTileRender(
       title = "ON AIR";
       if (view.on) {
         const timer = view.since !== undefined ? ` ${elapsed(now - view.since)}` : "";
-        lines.push({ text: `● ON AIR${timer}`, tone: "bad", bold: true });
+        lines.push({ text: `● ON AIR${timer}`, tone: "bad", bold: true, center: true });
         if (view.reasons.length > 0) {
-          lines.push({ text: view.reasons.map((r) => r.text).join(", "), tone: "warn" });
+          lines.push({ text: view.reasons.map((r) => r.text).join(", "), tone: "warn", center: true });
         }
         if (!focused) borderTone = "bad";
       } else {
-        lines.push({ text: "○ Off air", tone: "muted" });
+        lines.push({ text: "○ Off air", tone: "muted", center: true });
       }
       break;
     }
 
     case "processes": {
       title = "PROCESSES";
-      if (!stats) {
+      if (deck.processes.length > 0) {
+        for (const proc of deck.processes) {
+          const cpuStr = `${proc.cpu >= 10 ? Math.round(proc.cpu) : proc.cpu.toFixed(1)}%`;
+          const tone: Tone = proc.cpu >= 80 ? "bad" : proc.cpu >= 40 ? "warn" : "ok";
+          lines.push({ text: twoColLine(proc.name, cpuStr, innerW), tone });
+        }
+      } else if (!stats) {
         lines.push({ text: "Top CPU", tone: "muted" });
       } else {
         lines.push({ text: `Top CPU (${Math.round(stats.cpu)}%)`, bold: true });
@@ -1131,8 +1238,11 @@ function renderHeader(
   readOnly: boolean,
   hitboxes: Hitbox[],
 ): number {
+  canvas.fillRect(0, 0, canvas.cols, 1, " ", "default", BG_BAR);
+  canvas.fillRect(0, 1, canvas.cols, 1, " ", "default", BG_CANVAS);
+
   let x = 0;
-  x += canvas.write(x, 0, " Nookdeck ", canvas.cols - x, { tone: "accent", bold: true });
+  x += canvas.write(x, 0, " NOOKDECK ", canvas.cols - x, { tone: "accent", bold: true, bg: BG_BAR });
 
   const statusText =
     deck.status === "online"
@@ -1150,30 +1260,30 @@ function renderHeader(
         : deck.status === "pair"
           ? "warn"
           : "bad";
-  x += canvas.write(x, 0, statusText, canvas.cols - x, { tone: statusTone, bold: true });
+  x += canvas.write(x, 0, statusText, canvas.cols - x, { tone: statusTone, bold: true, bg: BG_BAR });
 
   if (deck.localSession) {
-    x += canvas.write(x, 0, " LOCAL", canvas.cols - x, { tone: "muted" });
+    x += canvas.write(x, 0, " · LOCAL", canvas.cols - x, { tone: "muted", bg: BG_BAR });
   }
   if (readOnly) {
-    x += canvas.write(x, 0, " RO", canvas.cols - x, { tone: "warn", bold: true });
+    x += canvas.write(x, 0, " [RO]", canvas.cols - x, { tone: "warn", bold: true, bg: BG_BAR });
   }
   if (deck.onair?.on) {
-    x += canvas.write(x, 0, " [ON AIR]", canvas.cols - x, { tone: "bad", bold: true });
+    x += canvas.write(x, 0, " [ON AIR]", canvas.cols - x, { tone: "bad", bold: true, bg: BG_BAR });
   }
   if (deck.perms.length > 0 || deck.questions.length > 0) {
-    x += canvas.write(x, 0, ` [P:${deck.perms.length} Q:${deck.questions.length}]`, canvas.cols - x, { tone: "warn", bold: true });
+    x += canvas.write(x, 0, ` [P:${deck.perms.length} Q:${deck.questions.length}]`, canvas.cols - x, { tone: "warn", bold: true, bg: BG_BAR });
   }
   if (deck.sleepAt !== null) {
-    x += canvas.write(x, 0, " [SLEEP]", canvas.cols - x, { tone: "muted" });
+    x += canvas.write(x, 0, " [SLEEP]", canvas.cols - x, { tone: "muted", bg: BG_BAR });
   }
 
   if (deck.stats && canvas.cols >= 50) {
     const memPct = deck.stats.memTotal > 0 ? Math.round((deck.stats.memUsed / deck.stats.memTotal) * 100) : 0;
-    const chip = `CPU ${Math.round(deck.stats.cpu)}% MEM ${memPct}% `;
+    const chip = `CPU ${Math.round(deck.stats.cpu)}% · MEM ${memPct}% `;
     const chipW = displayWidth(chip);
     if (canvas.cols - chipW > x + 2) {
-      canvas.write(canvas.cols - chipW, 0, chip, chipW, { tone: "muted" });
+      canvas.write(canvas.cols - chipW, 0, chip, chipW, { tone: "muted", bg: BG_BAR });
     }
   }
 
@@ -1181,12 +1291,14 @@ function renderHeader(
   for (let i = 0; i < pages.length; i++) {
     const p = pages[i]!;
     const isAct = p.id === activePage?.id;
-    const label = `[${i + 1}:${p.name}]`;
+    const label = isAct ? ` ${i + 1}:${p.name} ` : ` ${i + 1}:${p.name} `;
     const w = displayWidth(label);
     if (tx + w >= canvas.cols) break;
     const written = canvas.write(tx, 1, label, canvas.cols - tx, {
-      tone: isAct ? "accent" : "muted",
+      tone: isAct ? "default" : "muted",
       bold: isAct,
+      fg: isAct ? [255, 255, 255] : undefined,
+      bg: isAct ? [37, 99, 235] : BG_BAR,
     });
     if (written > 0) {
       hitboxes.push({
@@ -1202,7 +1314,7 @@ function renderHeader(
 
   if (deck.goto) {
     const targetPage = resolveActivePage(deck.layout, null, deck.goto.pageId);
-    const gotoStr = `Goto->${targetPage?.name ?? deck.goto.pageId}(${deck.goto.countdown}s)`;
+    const gotoStr = `Goto→${targetPage?.name ?? deck.goto.pageId}(${deck.goto.countdown}s)`;
     const gw = displayWidth(gotoStr);
     if (tx + gw + 1 < canvas.cols) {
       const gx = canvas.cols - gw - 1;
@@ -1226,19 +1338,21 @@ function renderHeader(
 
 function renderFooter(canvas: Canvas, ui: TuiUiState, readOnly: boolean, now: number): void {
   const y = canvas.rows - 1;
+  canvas.fillRect(0, y, canvas.cols, 1, " ", "default", BG_BAR);
   const toastActive = ui.toast && now - ui.toast.at < 4000;
   if (toastActive && ui.toast) {
     const prefix = ui.toast.ok ? "✓ " : "! ";
     canvas.write(1, y, `${prefix}${ui.toast.text}`, canvas.cols - 2, {
       tone: ui.toast.ok ? "ok" : "bad",
       bold: true,
+      bg: BG_BAR,
     });
     return;
   }
   const hints = readOnly
     ? "Arrows/hjkl:Nav 1-9/Tab:Page n:Notes ?:Help r:Reconn q:Quit [READ-ONLY]"
     : "Arrows/hjkl:Nav Enter:Act 1-9/Tab:Page n:Notes ?:Help r:Reconn q:Quit";
-  canvas.write(1, y, hints, canvas.cols - 2, { tone: "muted" });
+  canvas.write(1, y, hints, canvas.cols - 2, { tone: "muted", bg: BG_BAR });
 }
 
 function renderGridPage(
@@ -1253,165 +1367,94 @@ function renderGridPage(
 ): void {
   const cols = Math.max(1, page.columns);
   const rows = Math.max(1, page.rows);
-  const gridW = canvas.cols;
-  const gridH = Math.max(rows * 3 + 1, availH);
+  const padX = canvas.cols >= cols * 10 ? 1 : 0;
+  const colGap = canvas.cols >= cols * 10 ? 1 : 0;
+  const areaW = canvas.cols - padX * 2;
+  const cellSpanW = areaW + colGap;
 
-  const colX: number[] = [];
-  for (let c = 0; c <= cols; c++) {
-    colX.push(Math.floor((c * (gridW - 1)) / cols));
-  }
+  const colStart = (c: number): number => padX + Math.floor((c * cellSpanW) / cols);
+  const colEnd = (cEnd: number): number => padX + Math.floor((cEnd * cellSpanW) / cols) - colGap;
+
   const rowY: number[] = [];
-  const effectiveH = Math.min(gridH, availH);
-  const spanH = Math.max(rows, effectiveH - 1);
+  const spanH = Math.max(rows * 3, availH);
   for (let r = 0; r <= rows; r++) {
     rowY.push(topY + Math.floor((r * spanH) / rows));
   }
 
-  const totalH = rowY[rows]! - topY + 1;
-  const maskGrid: number[][] = Array.from({ length: totalH }, () => Array(gridW).fill(0));
-  const toneGrid: Tone[][] = Array.from({ length: totalH }, (): Tone[] => Array<Tone>(gridW).fill("muted"));
-
-  const tonePriority = (t: Tone): number => {
-    switch (t) {
-      case "cursor":
-        return 5;
-      case "bad":
-        return 4;
-      case "warn":
-        return 3;
-      case "ok":
-        return 2;
-      case "accent":
-        return 2;
-      case "default":
-        return 1;
-      case "muted":
-        return 0;
-    }
-  };
-
-  const addBorder = (x1: number, y1: number, x2: number, y2: number, tone: Tone): void => {
-    const ry1 = y1 - topY;
-    const ry2 = y2 - topY;
-    const setEdge = (gx: number, gy: number, bit: number) => {
-      if (gy < 0 || gy >= totalH || gx < 0 || gx >= gridW) return;
-      maskGrid[gy]![gx] |= bit;
-      if (tonePriority(tone) >= tonePriority(toneGrid[gy]![gx]!)) {
-        toneGrid[gy]![gx] = tone;
-      }
-    };
-    for (let x = x1; x <= x2; x++) {
-      if (x < x2) {
-        setEdge(x, ry1, RIGHT);
-        setEdge(x, ry2, RIGHT);
-      }
-      if (x > x1) {
-        setEdge(x, ry1, LEFT);
-        setEdge(x, ry2, LEFT);
-      }
-    }
-    for (let ry = ry1; ry <= ry2; ry++) {
-      if (ry < ry2) {
-        setEdge(x1, ry, DOWN);
-        setEdge(x2, ry, DOWN);
-      }
-      if (ry > ry1) {
-        setEdge(x1, ry, UP);
-        setEdge(x2, ry, UP);
-      }
-    }
-  };
-
-  const occupied: boolean[][] = Array.from({ length: rows }, () => Array(cols).fill(false));
   const focused = findTileAt(page, ui.cursorX, ui.cursorY);
-
-  for (const item of page.items) {
-    const b = itemBounds(item, page);
-    for (let yy = b.y; yy < b.y + b.h; yy++) {
-      for (let xx = b.x; xx < b.x + b.w; xx++) {
-        occupied[yy]![xx] = true;
-      }
-    }
-  }
-
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      if (!occupied[r]![c]) {
-        addBorder(colX[c]!, rowY[r]!, colX[c + 1]!, rowY[r + 1]!, "muted");
-      }
-    }
-  }
-
   const sorted = sortedPageItems(page);
-  const renderedTiles: { item: Item; b: { x: number; y: number; w: number; h: number }; x1: number; y1: number; x2: number; y2: number; isFocused: boolean; view: TileRender }[] = [];
 
   for (const item of sorted) {
     const b = itemBounds(item, page);
-    const x1 = colX[b.x]!;
-    const x2 = colX[b.x + b.w]!;
+    const x1 = colStart(b.x);
+    const x2 = colEnd(b.x + b.w);
     const y1 = rowY[b.y]!;
-    const y2 = rowY[b.y + b.h]!;
+    const y2 = Math.min(canvas.rows - 1, rowY[b.y + b.h]!);
+    const cardW = x2 - x1;
+    const cardH = y2 - y1;
+    if (cardW < 4 || cardH < 3) continue;
+
     const isFocused = focused ? focused.id === item.id : false;
-    const innerW = Math.max(1, x2 - x1 - 2);
-    const view = buildTileRender(item, deck, innerW, now, isFocused);
+    const padIn = cardW >= 10 ? 1 : 0;
+    const innerW = Math.max(1, cardW - 2 - padIn * 2);
+    const innerH = Math.max(1, cardH - 2);
+    const view = buildTileRender(item, deck, innerW, innerH, now, isFocused);
 
-    for (let ry = y1 - topY + 1; ry < y2 - topY; ry++) {
-      for (let gx = x1 + 1; gx < x2; gx++) {
-        if (ry >= 0 && ry < totalH && gx >= 0 && gx < gridW) {
-          maskGrid[ry]![gx] = 0;
-        }
-      }
-    }
-    addBorder(x1, y1, x2, y2, view.borderTone);
-    renderedTiles.push({ item, b, x1, y1, x2, y2, isFocused, view });
-  }
+    const itemRgb = parseHexColor(item.color);
+    const baseBg = isFocused ? BG_CARD_FOCUSED : BG_CARD;
+    const cardBg = itemRgb ? mixRgb(baseBg, itemRgb, isFocused ? 0.22 : 0.10) : baseBg;
+    const borderRgb = isFocused
+      ? TONE_RGB.cursor
+      : view.borderTone !== "default"
+        ? TONE_RGB[view.borderTone]
+        : itemRgb
+          ? mixRgb(itemRgb, [255, 255, 255], 0.15)
+          : [56, 68, 84] as const;
+    const titlePrefix = isFocused ? "◆ " : "";
+    const titleRgb = isFocused ? TONE_RGB.cursor : itemRgb ? mixRgb(itemRgb, [255, 255, 255], 0.35) : TONE_RGB.accent;
 
-  for (let ry = 0; ry < totalH; ry++) {
-    const cy = topY + ry;
-    if (cy >= canvas.rows - 1) break;
-    for (let gx = 0; gx < gridW; gx++) {
-      const mask = maskGrid[ry]![gx]!;
-      if (mask === 0) continue;
-      const ch = BOX_CHARS[mask] ?? "┼";
-      const tone = toneGrid[ry]![gx]!;
-      canvas.setCell(gx, cy, ch, tone, tone === "cursor");
-    }
-  }
+    canvas.fillRect(x1, y1, cardW, cardH, " ", "default", cardBg);
+    canvas.drawBox(x1, y1, cardW, cardH, isFocused ? "cursor" : view.borderTone, isFocused, {
+      fg: borderRgb,
+      bg: cardBg,
+      title: `${titlePrefix}${view.title}`,
+      titleFg: titleRgb,
+      titleBold: isFocused || Boolean(itemRgb),
+    });
 
-  if (!focused && ui.cursorX >= 0 && ui.cursorX < cols && ui.cursorY >= 0 && ui.cursorY < rows) {
-    const ex1 = colX[ui.cursorX]!;
-    const ey1 = rowY[ui.cursorY]!;
-    canvas.write(ex1 + 1, ey1 + 1, "▶", Math.max(1, colX[ui.cursorX + 1]! - ex1 - 2), { tone: "cursor", bold: true });
-  }
-
-  for (const t of renderedTiles) {
-    const innerW = Math.max(0, t.x2 - t.x1 - 1);
-    const innerH = Math.max(0, t.y2 - t.y1 - 1);
-    if (innerW >= 1 && innerH >= 1) {
-      const prefix = t.isFocused ? "▶ " : "";
-      const titleTone: Tone = t.isFocused ? "cursor" : t.view.borderTone !== "default" ? t.view.borderTone : "accent";
-      canvas.write(t.x1 + 1, t.y1 + 1, `${prefix}${t.view.title}`, innerW, {
-        tone: titleTone,
-        bold: t.isFocused,
+    const visibleCount = Math.min(innerH, view.lines.length);
+    const padTop = innerH > visibleCount ? Math.floor((innerH - visibleCount) / 2) : 0;
+    for (let i = 0; i < visibleCount; i++) {
+      const ln = view.lines[i]!;
+      const lw = displayWidth(ln.text);
+      const startX = ln.center && lw < innerW
+        ? x1 + 1 + padIn + Math.floor((innerW - lw) / 2)
+        : x1 + 1 + padIn;
+      canvas.write(startX, y1 + 1 + padTop + i, ln.text, innerW, {
+        tone: ln.tone ?? "default",
+        bold: ln.bold ?? false,
+        fg: ln.fg,
+        bg: cardBg,
       });
-
-      const bodyMaxRows = Math.max(0, innerH - 1);
-      for (let i = 0; i < bodyMaxRows && i < t.view.lines.length; i++) {
-        const ln = t.view.lines[i]!;
-        canvas.write(t.x1 + 1, t.y1 + 2 + i, ln.text, innerW, {
-          tone: ln.tone ?? "default",
-          bold: ln.bold ?? false,
-        });
-      }
     }
 
     hitboxes.push({
-      x1: t.x1 + 1,
-      y1: t.y1 + 1,
-      x2: t.x2 + 1,
-      y2: Math.min(canvas.rows - 1, t.y2 + 1),
-      target: { kind: "tile", x: t.b.x, y: t.b.y, itemId: t.item.id },
+      x1: x1 + 1,
+      y1: y1 + 1,
+      x2,
+      y2,
+      target: { kind: "tile", x: b.x, y: b.y, itemId: item.id },
     });
+  }
+
+  if (!focused && ui.cursorX >= 0 && ui.cursorX < cols && ui.cursorY >= 0 && ui.cursorY < rows) {
+    const ex1 = colStart(ui.cursorX);
+    const ex2 = colEnd(ui.cursorX + 1);
+    const ey1 = rowY[ui.cursorY]!;
+    const ey2 = Math.min(canvas.rows - 1, rowY[ui.cursorY + 1]!);
+    if (ex2 - ex1 >= 4 && ey2 - ey1 >= 3) {
+      canvas.drawBox(ex1, ey1, ex2 - ex1, ey2 - ey1, "cursor", true, { bg: BG_CANVAS });
+    }
   }
 }
 
@@ -1446,7 +1489,7 @@ function renderListPage(
     const y = topY + i;
     if (y >= canvas.rows - 1) break;
 
-    const view = buildTileRender(item, deck, Math.max(16, canvas.cols - 6), now, isSel);
+    const view = buildTileRender(item, deck, Math.max(16, canvas.cols - 6), 1, now, isSel);
     const marker = isSel ? "> " : "  ";
     const rowText = view.summary ? `${marker}${view.title} — ${view.summary}` : `${marker}${view.title}`;
     canvas.write(1, y, rowText, canvas.cols - 2, {
@@ -1746,9 +1789,8 @@ function renderModal(canvas: Canvas, spec: ModalSpec, hitboxes: Hitbox[]): void 
   const x0 = Math.max(0, Math.floor((canvas.cols - mw) / 2));
   const y0 = Math.max(0, Math.floor((canvas.rows - mh) / 2));
 
-  canvas.fillRect(x0, y0, mw, mh, " ", "default");
-  canvas.drawBox(x0, y0, mw, mh, "accent", true);
-  canvas.write(x0 + 2, y0, ` ${spec.title} `, mw - 4, { tone: "accent", bold: true });
+  canvas.fillRect(x0, y0, mw, mh, " ", "default", BG_MODAL);
+  canvas.drawBox(x0, y0, mw, mh, "accent", true, { bg: BG_MODAL, title: spec.title });
 
   const bodyEndY = y0 + mh - 1 - btnRowCount;
   for (let i = 0; i < visibleLines.length; i++) {
