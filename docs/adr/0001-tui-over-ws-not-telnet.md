@@ -1,0 +1,3 @@
+# TUI client connects over WebSocket instead of an embedded Telnet server
+
+We need a terminal view of a Nookdeck **Deck Client**. We decided to add a `nookdeck tui` CLI command (aliased as `nookdeck view`) that speaks the existing HTTP pairing and `/ws` WebSocket protocol, rather than adding a raw TCP or Telnet listener to the **Agent**. Embedding a Telnet server would expose a second unauthenticated network protocol, duplicate terminal negotiation logic, and bypass existing WebSocket origin and host checks, whereas a CLI client reuses the same live state stream and action handlers as the web **Deck Client**.
