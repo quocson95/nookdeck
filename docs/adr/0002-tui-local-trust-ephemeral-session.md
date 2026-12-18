@@ -1,0 +1,3 @@
+# Local Trust uses an ephemeral WebSocket session instead of devices.json
+
+A **TUI Client** running on the same host should connect without a PIN prompt and without polluting the **Paired Devices** list shown for phones. We decided that `/ws` accepts an ephemeral **Local Trust** session when the peer is loopback, `Host` and `Origin` match localhost, and the upgrade carries the `x-nookdeck: 1` header, instead of auto-pairing into `devices.json`. Because browsers cannot set custom `x-nookdeck` headers on WebSocket upgrades, loopback scripts and local TUI sessions connect directly while web pages remain blocked from opening unauthorized local sockets.
