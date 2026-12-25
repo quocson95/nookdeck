@@ -7,6 +7,7 @@ import { join } from "node:path";
 process.env.NOOKDECK_HOME ??= mkdtempSync(join(tmpdir(), "pd-doc-linux-"));
 const D = await import("../src/doctor");
 const I = await import("../src/i18n");
+const C = await import("../src/ai/claude");
 afterAll(() => I.setLanguage("en"));
 
 type P = import("../src/doctor").Probes;
@@ -177,6 +178,15 @@ describe("the Linux doctor", () => {
   test("network and Claude sign-in", async () => {
     expect((await doctor({ addresses: [] })).item("network").status).toBe("missing");
     expect((await doctor()).item("keychain-claude")).toMatchObject({ status: "missing", fix: { text: "Sign in to Claude Code on this computer." } });
+    expect((await doctor({}, { claude: { ok: false, error: C.SIGNED_OUT } })).item("keychain-claude").status).toBe("missing");
+    expect((await doctor({}, { claude: { ok: true } })).item("keychain-claude").status).toBe("ok");
+    const noScope = (await doctor({}, { claude: { ok: false, error: C.TOKEN_NO_USAGE_SCOPE } })).item("keychain-claude");
+    expect(noScope.status).toBe("denied");
+    expect(noScope.detail).toContain(C.TOKEN_NO_USAGE_SCOPE);
+    expect((await doctor({}, { claude: { ok: false, error: C.TOKEN_AUTH_UNSUPPORTED } })).item("keychain-claude")).toMatchObject({
+      status: "ok",
+      detail: C.TOKEN_AUTH_UNSUPPORTED,
+    });
   });
   test("Vietnamese and Chinese: every Linux doctor text has a translation", async () => {
     for (const lang of ["vi", "zh"] as const) {
@@ -185,6 +195,11 @@ describe("the Linux doctor", () => {
       const text = D.formatReport(r);
       expect(text).not.toContain("Key presses and typing");
       expect(text).not.toContain("not found:");
+      expect((await doctor({}, { claude: { ok: false, error: I.t(C.RATE_LIMITED) } })).item("keychain-claude").status).toBe("ok");
+      expect((await doctor({}, { claude: { ok: false, error: C.TOKEN_AUTH_UNSUPPORTED } })).item("keychain-claude")).toMatchObject({
+        status: "ok",
+        detail: I.t(C.TOKEN_AUTH_UNSUPPORTED),
+      });
     }
     I.setLanguage("en");
   });

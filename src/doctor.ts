@@ -10,6 +10,7 @@ import { SERVICE_LABEL, commandInstance, defaultProgram, hookTargets, repointCom
 import { HOOK_EVENT, ASK_EVENT, HOOK_MARKER, ASK_MARKER, type HookTool } from "./hooks-install";
 import { readFile } from "node:fs/promises";
 import type { HassStatus } from "./hass/client";
+import { RATE_LIMITED, SIGNED_OUT, TOKEN_AUTH_UNSUPPORTED, TOKEN_NO_USAGE_SCOPE, TOKEN_NOT_IN_FILE } from "./ai/claude";
 
 /**
  * `nookdeck doctor`: what macOS lets Nookdeck do. TCC attributes a permission to the RESPONSIBLE process: the nookdeck
@@ -142,18 +143,85 @@ async function nowPlayingAll(p: Probes): Promise<DoctorItem> {
   };
 }
 
+const matchesClaudeKey = (err: string | undefined, key: string): boolean => Boolean(err && (err === key || err === t(key)));
+
+export function claudeDoctorItem(
+  opts: { title: string; has: boolean; missingFix: string; deniedFix: string },
+  ctx: DoctorCtx,
+): DoctorItem {
+  const id = "keychain-claude";
+  const c = ctx.claude;
+  const err = c?.error;
+  if (c?.ok) {
+    return {
+      id,
+      title: opts.title,
+      status: "ok",
+      detail: opts.has ? t("the item exists and the last read worked") : t("a Claude Code token is set and the last read worked"),
+    };
+  }
+  if (c && !c.pending && (matchesClaudeKey(err, RATE_LIMITED) || /rate.?limit|\b429\b/i.test(err ?? ""))) {
+    return {
+      id,
+      title: opts.title,
+      status: "ok",
+      detail: t("the sign-in is readable; Claude is rate limiting the quota check, it retries later"),
+    };
+  }
+  if (c && !c.pending && matchesClaudeKey(err, TOKEN_AUTH_UNSUPPORTED)) {
+    return { id, title: opts.title, status: "ok", detail: t(TOKEN_AUTH_UNSUPPORTED) };
+  }
+  if (c && !c.pending && matchesClaudeKey(err, TOKEN_NO_USAGE_SCOPE)) {
+    return {
+      id,
+      title: opts.title,
+      status: "denied",
+      detail: opts.has
+        ? t("the item exists but the last read failed: {why}", { why: err! })
+        : t("a Claude Code token is set, but the last read failed: {why}", { why: err! }),
+      fix: { text: t("Run `claude` and use /login if you want Nookdeck to show your Claude quota.") },
+    };
+  }
+  if (!opts.has) {
+    if (c && !c.pending && err && !matchesClaudeKey(err, SIGNED_OUT) && !matchesClaudeKey(err, TOKEN_NOT_IN_FILE)) {
+      return {
+        id,
+        title: opts.title,
+        status: "denied",
+        detail: t("a Claude Code token is set, but the last read failed: {why}", { why: err }),
+        fix: { text: opts.deniedFix },
+      };
+    }
+    return {
+      id,
+      title: opts.title,
+      status: "missing",
+      detail: t("no Claude Code sign-in found (the quota tile stays empty)"),
+      fix: { text: opts.missingFix },
+    };
+  }
+  if (!c) return { id, title: opts.title, status: "unknown", detail: t("the item exists; not read yet") };
+  if (c.pending) return { id, title: opts.title, status: "unknown", detail: t("checking…") };
+  return {
+    id,
+    title: opts.title,
+    status: "denied",
+    detail: t("the item exists but the last read failed: {why}", { why: err ?? "?" }),
+    fix: { text: opts.deniedFix },
+  };
+}
+
 async function keychainClaude(p: Probes, ctx: DoctorCtx): Promise<DoctorItem> {
   const title = t("Keychain: Claude Code sign-in");
   if (p.platform !== "darwin") return { id: "keychain-claude", title, status: "n/a", detail: t("macOS only") };
   // no -w: only asks whether the item exists, so this never reads the secret and never prompts
   const r = await p.run(["security", "find-generic-password", "-s", "Claude Code-credentials"]);
-  if (r.code !== 0) return { id: "keychain-claude", title, status: "missing", detail: t("no Claude Code sign-in found (the quota tile stays empty)"), fix: { text: t("Sign in to Claude Code on this Mac.") } };
-  if (!ctx.claude) return { id: "keychain-claude", title, status: "unknown", detail: t("the item exists; not read yet") };
-  if (ctx.claude.pending) return { id: "keychain-claude", title, status: "unknown", detail: t("checking…") };
-  if (ctx.claude.ok) return { id: "keychain-claude", title, status: "ok", detail: t("the item exists and the last read worked") };
-  // a rate limit (or another answer from Claude's server) means the Keychain read itself worked: not a permission problem
-  if (/rate.?limit|\b429\b/i.test(ctx.claude.error ?? "")) return { id: "keychain-claude", title, status: "ok", detail: t("the sign-in is readable; Claude is rate limiting the quota check, it retries later") };
-  return { id: "keychain-claude", title, status: "denied", detail: t("the item exists but the last read failed: {why}", { why: ctx.claude.error ?? "?" }), fix: { text: t("If macOS asked to access the Keychain, choose Always Allow. Otherwise sign in to Claude Code again.") } };
+  return claudeDoctorItem({
+    title,
+    has: r.code === 0,
+    missingFix: t("Sign in to Claude Code on this Mac."),
+    deniedFix: t("If macOS asked to access the Keychain, choose Always Allow. Otherwise sign in to Claude Code again."),
+  }, ctx);
 }
 
 function keychainHass(p: Probes, ctx: DoctorCtx): DoctorItem {
@@ -390,12 +458,12 @@ function linuxNetwork(p: Probes): DoctorItem {
 }
 
 function linuxClaude(p: Probes, ctx: DoctorCtx): DoctorItem {
-  const title = t("Claude Code sign-in");
-  if (!p.fileExists(p.claudeCredentialsFile())) return { id: "keychain-claude", title, status: "missing", detail: t("no Claude Code sign-in found (the quota tile stays empty)"), fix: { text: t("Sign in to Claude Code on this computer.") } };
-  if (!ctx.claude) return { id: "keychain-claude", title, status: "unknown", detail: t("the item exists; not read yet") };
-  if (ctx.claude.pending) return { id: "keychain-claude", title, status: "unknown", detail: t("checking…") };
-  if (ctx.claude.ok || /rate.?limit|\b429\b/i.test(ctx.claude.error ?? "")) return { id: "keychain-claude", title, status: "ok", detail: t("the item exists and the last read worked") };
-  return { id: "keychain-claude", title, status: "denied", detail: t("the item exists but the last read failed: {why}", { why: ctx.claude.error ?? "?" }), fix: { text: t("Sign in to Claude Code again.") } };
+  return claudeDoctorItem({
+    title: t("Claude Code sign-in"),
+    has: p.fileExists(p.claudeCredentialsFile()),
+    missingFix: t("Sign in to Claude Code on this computer."),
+    deniedFix: t("Sign in to Claude Code again."),
+  }, ctx);
 }
 
 async function runLinux(p: Probes, ctx: DoctorCtx): Promise<DoctorReport> {

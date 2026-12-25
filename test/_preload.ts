@@ -27,6 +27,9 @@ process.env.XDG_STATE_HOME = join(sandbox, "xdg-state");
 process.env.NOOKDECK_OPENCODE_CONFIG_DIR = join(sandbox, "opencode-config");
 process.env.NOOKDECK_OPENCODE = join(sandbox, "no-such-opencode"); // `opencode --version` never runs the real one
 process.env.NOOKDECK_GROK = join(sandbox, "no-such-grok");
+delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+delete process.env.ANTHROPIC_AUTH_TOKEN;
+delete process.env.ANTHROPIC_API_KEY;
 
 const real = homedir();
 const norm = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
